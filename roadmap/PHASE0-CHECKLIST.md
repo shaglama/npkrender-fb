@@ -16,6 +16,15 @@ Each seed compiles with `npkc --extra-picky=no-wildx`, links and exits `0` at `-
 
 - `src/seed/npkrender_fb_seed.npk`: NIKOS `0` errors, `0` warnings (`210` checks: `176` `Ok`, `34` `Unreachable`)
 
+## Open Requests to Nitpick
+
+The plan works without these; each one removes a limit named in the blueprint.
+
+- `lib/` has no thread, thread-pool or mutex module (`CONCURRENCY_REFERENCE.md` lists the concurrency library as open). The renderer is single-threaded until it exists; bands are already independent (blueprint §3 item 5).
+- `simd<T, N>` has no lanewise `min`/`max`, no select and no load from a slice. The blend kernel avoids them, and each kernel ships as scalar or `simd` code according to measurement (blueprint §3 item 5).
+- `nbridge::Shm.memfd` is `hidden`, so `shm_create_sealed` cannot back a `wl_shm` pool. The pool makes its own sealed memfd through `nsys` (blueprint §2.3 item 5).
+- A library cannot register cleanup for a trap (`defer` does not run, `failsafe` is the application's). `fb_emergency_text_mode` is the workaround for `fbdev` (blueprint §2.4 item 7).
+
 ## Quick Verification Command
 ```bash
 ./scripts/verify_seed.sh                  # skips NIKOS, out loud, when it is not installed
