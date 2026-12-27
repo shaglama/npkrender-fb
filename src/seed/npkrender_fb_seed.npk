@@ -1,0 +1,155 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-fb (shaglama/npkrender-fb).
+mod:npkrender_fb_seed;
+
+pub fixed uint32:DRM_FORMAT_XRGB8888_LE = 875713112u32; // 'X','R','2','4' = 0x34325258
+pub fixed uint32:DRM_FORMAT_ARGB8888_LE = 875713089u32; // 'A','R','2','4' = 0x34325241
+pub fixed uint32:DRM_FORMAT_RGB565_LE   = 909199186u32; // 'R','G','1','6' = 0x36314752
+
+pub func:all_tiles_dirty_mask = uint64() pure never fails {
+    pass ((4294967295u64 << 32u64) | 4294967295u64);
+};
+
+// 1. 64-bit Checked Scanout Stride & Mapping Validator (defeats CVE-2026-143606 fbdev overflow, CVE-2014-9766 pixman, CVE-2008-1379 MIT-SHM).
+pub func:validate_scanout_geometry = bool(int64:width_px, int64:height_px, int64:bpp_bytes, int64:pitch_bytes, int64:base_off, int64:map_bytes) pure never fails {
+    if ((width_px < 1i64) || (width_px > 32768i64)) { pass false; }
+    if ((height_px < 1i64) || (height_px > 32768i64)) { pass false; }
+    if ((bpp_bytes != 2i64) && (bpp_bytes != 3i64) && (bpp_bytes != 4i64)) { pass false; }
+    int64:min_row_bytes = width_px * bpp_bytes;
+    if ((pitch_bytes < min_row_bytes) || (pitch_bytes > 262144i64)) { pass false; }
+    if ((base_off < 0i64) || (map_bytes <= base_off)) { pass false; }
+    int64:avail_bytes = map_bytes - base_off;
+    int64:total_req = ((height_px - 1i64) * pitch_bytes) + min_row_bytes;
+    pass (total_req <= avail_bytes);
+};
+
+// 2. Page-Flipping `buffer_age` (1..3) Tile Damage-Ring Accumulator (prevents double/triple-buffer ghosting!).
+pub func:union_damage_by_buffer_age = uint64(uint64:dmg_curr, uint64:dmg_prev1, uint64:dmg_prev2, int64:buf_age) pure never fails {
+    if (buf_age == 1i64) { pass dmg_curr; }
+    if (buf_age == 2i64) { pass (dmg_curr | dmg_prev1); }
+    if (buf_age == 3i64) { pass (dmg_curr | dmg_prev1 | dmg_prev2); }
+    // Unknown, fresh, or >3 age: mark all 64 viewport macro-tiles dirty (`~0u64`).
+    pass (raw all_tiles_dirty_mask());
+};
+
+// 3. Zero-Float `Q26.6` Analytical Box / Chamfered-Corner SDF Coverage (`clamp(0.5px - d, 0, 1)` -> `0..255`).
+pub func:eval_box_sdf_alpha_q6 = uint8(int64:px_q6, int64:py_q6, int64:half_w_q6, int64:half_h_q6) pure never fails {
+    int64:ax = is (px_q6 < 0i64) : (0i64 - (is (px_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : px_q6)) : (is (px_q6 > 16777216i64) : 16777216i64 : px_q6);
+    int64:ay = is (py_q6 < 0i64) : (0i64 - (is (py_q6 < (0i64 - 16777216i64)) : (0i64 - 16777216i64) : py_q6)) : (is (py_q6 > 16777216i64) : 16777216i64 : py_q6);
+    int64:hw = is (half_w_q6 < 0i64) : 0i64 : (is (half_w_q6 > 16777216i64) : 16777216i64 : half_w_q6);
+    int64:hh = is (half_h_q6 < 0i64) : 0i64 : (is (half_h_q6 > 16777216i64) : 16777216i64 : half_h_q6);
+    int64:dx = ax - hw;
+    int64:dy = ay - hh;
+    int64:d_q6 = is (dx > dy) : dx : dy;
+    // 0.5 px = 32 in Q26.6; coverage spans d_q6 in [-32, +32] -> [64, 0]
+    int64:cov_q6 = is (d_q6 <= (0i64 - 32i64)) : 64i64 : (is (d_q6 >= 32i64) : 0i64 : (32i64 - d_q6));
+    int64:alpha = ((cov_q6 * 255i64) + 32i64) >> 6i64;
+    pass (alpha =>! uint8);
+};
+
+// 4. Premultiplied `Bgra8Premul` Porter-Duff `SrcOver` Compositor (`out = src + round(dst * (255 - src.a) / 255)`).
+// `>> 8` alone is a divide by 256: it would turn an opaque destination translucent. `div255_round` is exact for every product of two bytes.
+pub func:div255_round = uint32(uint32:x) pure never fails {
+    uint32:c = is (x > 65025u32) : 65025u32 : x;
+    uint32:t = c + 128u32;
+    pass ((t + (t >> 8u32)) >> 8u32);
+};
+
+pub func:blend_premul_src_over_bgra = uint32(uint32:dst_px, uint32:src_px) pure never fails {
+    uint32:sa = (src_px >> 24u32) & 255u32;
+    if (sa == 0u32) { pass dst_px; }
+    if (sa == 255u32) { pass src_px; }
+    uint32:inv_a = 255u32 - sa;
+
+    uint32:sb = src_px & 255u32;
+    uint32:sg = (src_px >> 8u32) & 255u32;
+    uint32:sr = (src_px >> 16u32) & 255u32;
+
+    uint32:db = dst_px & 255u32;
+    uint32:dg = (dst_px >> 8u32) & 255u32;
+    uint32:dr = (dst_px >> 16u32) & 255u32;
+    uint32:da = (dst_px >> 24u32) & 255u32;
+
+    uint32:ob_raw = sb + (raw div255_round(db * inv_a));
+    uint32:og_raw = sg + (raw div255_round(dg * inv_a));
+    uint32:or_raw = sr + (raw div255_round(dr * inv_a));
+    uint32:oa_raw = sa + (raw div255_round(da * inv_a));
+
+    uint32:ob = is (ob_raw > 255u32) : 255u32 : ob_raw;
+    uint32:og = is (og_raw > 255u32) : 255u32 : og_raw;
+    uint32:or_ch = is (or_raw > 255u32) : 255u32 : or_raw;
+    uint32:oa = is (oa_raw > 255u32) : 255u32 : oa_raw;
+
+    pass (ob | (og << 8u32) | (or_ch << 16u32) | (oa << 24u32));
+};
+
+// 5. Ordered 2x2 Bayer Dithered `XRGB8888 -> RGB565` Scanout Quantizer (eliminates 16-bit panel gradient banding).
+pub func:pack_dithered_rgb565 = uint16(uint8:r8, uint8:g8, uint8:b8, int64:x_px, int64:y_px) pure never fails {
+    int64:ix = (is (x_px < 0i64) : 0i64 : x_px) & 1i64;
+    int64:iy = (is (y_px < 0i64) : 0i64 : y_px) & 1i64;
+    // 2x2 Bayer matrix `[0, 2; 3, 1]` scaled to 0..6 for 5-bit RB and 0..3 for 6-bit G
+    int64:bayer = is (iy == 0i64) : (is (ix == 0i64) : 0i64 : 2i64) : (is (ix == 0i64) : 3i64 : 1i64);
+    int64:rb_dith = bayer * 2i64;
+    int64:r_add = (r8 => int64) + rb_dith;
+    int64:g_add = (g8 => int64) + bayer;
+    int64:b_add = (b8 => int64) + rb_dith;
+    uint16:r5 = ((is (r_add > 255i64) : 255i64 : r_add) >> 3i64) =>! uint16;
+    uint16:g6 = ((is (g_add > 255i64) : 255i64 : g_add) >> 2i64) =>! uint16;
+    uint16:b5 = ((is (b_add > 255i64) : 255i64 : b_add) >> 3i64) =>! uint16;
+    pass ((r5 << 11u16) | (g6 << 5u16) | b5);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Valid 1920x1080 XRGB8888 DRM dumb buffer with 64-byte padded pitch (`7680` bytes/line -> `8,294,400` bytes)
+    if (!(raw validate_scanout_geometry(1920i64, 1080i64, 4i64, 7680i64, 0i64, 8294400i64))) { pass 1i32; }
+    // Reject truncated shm pool (`8,294,399` bytes -> SIGBUS hazard!) and pitch narrower than width*bpp (`7600 < 7680`)
+    if (raw validate_scanout_geometry(1920i64, 1080i64, 4i64, 7680i64, 0i64, 8294399i64)) { pass 2i32; }
+    if (raw validate_scanout_geometry(1920i64, 1080i64, 4i64, 7600i64, 0i64, 8294400i64)) { pass 3i32; }
+
+    // 2. Triple-buffer (`age = 3`) unions all 3 damage masks; `age = 0` marks full screen dirty
+    if ((raw union_damage_by_buffer_age(1u64, 2u64, 4u64, 3i64)) != 7u64) { pass 4i32; }
+    if ((raw union_damage_by_buffer_age(1u64, 2u64, 4u64, 0i64)) != (raw all_tiles_dirty_mask())) { pass 5i32; }
+
+    // 3. Analytical box SDF: interior (`d = -64 <= -32 -> 255`), exact edge (`d = 0 -> ~128`), exterior (`d = +64 >= 32 -> 0`)
+    if ((raw eval_box_sdf_alpha_q6(0i64, 0i64, 640i64, 640i64)) != 255u8) { pass 6i32; }
+    uint8:edge_a = raw eval_box_sdf_alpha_q6(640i64, 0i64, 640i64, 640i64);
+    if ((edge_a < 127u8) || (edge_a > 128u8)) { pass 7i32; }
+    if ((raw eval_box_sdf_alpha_q6(704i64, 0i64, 640i64, 640i64)) != 0u8) { pass 8i32; }
+
+    // 4. Premultiplied SrcOver: 50% white (`0x80808080` = 2155905152) over opaque black (`0xFF000000` = 4278190080) -> alpha 255, RGB 128
+    uint32:blended = raw blend_premul_src_over_bgra(4278190080u32, 2155905152u32);
+    if (((blended >> 24u32) != 255u32) || ((blended & 255u32) != 128u32)) { pass 9i32; }
+    // Opaque white under a nearly transparent white (`0x01010101`) stays exactly opaque white
+    if ((raw blend_premul_src_over_bgra(4294967295u32, 16843009u32)) != 4294967295u32) { pass 11i32; }
+
+    // 5. RGB565 pure white `(255, 255, 255)` -> `0xFFFF` (`65535u16`) without overflow
+    if ((raw pack_dithered_rgb565(255u8, 255u8, 255u8, 1i64, 0i64)) != 65535u16) { pass 10i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
