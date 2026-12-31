@@ -45,6 +45,7 @@ pub enum:FbPrimKind = {
     SparseStripSpan;        // an outline that flatten_path_to_strips_q6 has made into strips [from, count]
     AtlasBlit;              // a part of a page of colours, pixel by pixel
     GlyphMaskBlit;          // a part of a page of coverage, in `color`, which is not multiplied by alpha
+    CoverBlit;              // the same filled with `paint`, like an outline: somebody has drawn that into the page already
     PushClip;               // what comes up to its Pop is cut by an outline: a rectangle with corners, or strips when `count` isn't 0
     PushLayer;              // what comes up to its Pop is drawn alone first, and then put onto the rest with `opacity` and `blend`
     PushMask;               // inside of a layer: what comes up to its Pop says how much is left of what the layer has already

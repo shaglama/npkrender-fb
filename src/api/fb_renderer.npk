@@ -18,7 +18,6 @@ pub struct:FbRenderer = {
     int64:width; int64:height;      // of the target of the last frame
     FbLimits:limits;
     FbQuality:quality;
-    FbPages:pages;
     FbCounters:counters;
     SoftCursor:cursor;
     TilePainter:painter;
@@ -44,7 +43,7 @@ pub struct:FbFrame = { FbError:err; FrameOutcome:outcome; };       // the outcom
 
 // It takes its size from the first target that it draws for, and another one whenever that has changed.
 pub func:fb_renderer = FbRenderer(FbLimits:limits) never fails {
-    pass FbRenderer{ width: 0i64, height: 0i64, limits: limits, quality: FbQuality.Full, pages: raw fb_pages(limits), counters: NO_COUNTS, cursor: raw soft_cursor(), painter: raw tile_painter(0i64, 0i64),
+    pass FbRenderer{ width: 0i64, height: 0i64, limits: limits, quality: FbQuality.Full, counters: NO_COUNTS, cursor: raw soft_cursor(), painter: raw tile_painter(0i64, 0i64),
                      grid: raw tile_grid(), marked: raw tile_bits(0i64, 0i64), wanted: raw tile_bits(0i64, 0i64), behind: raw tile_bits(0i64, 0i64), ring: raw damage_ring(0i64, 0i64),
                      stale: raw dirty_region(0i64, 0i64), changed: raw dirty_region(0i64, 0i64), shadow: raw list_init::<uint32>(1i64), band: raw list_init::<uint32>(1i64),
                      source: raw list_init::<uint32>(1i64), turned: raw list_init::<uint32>(1i64), sums: raw list_init::<uint64>(1i64), line: raw list_init::<uint32>(1i64), lines: raw blur_lines(), blank: true };
@@ -121,7 +120,7 @@ pub func:fb_move_cursor = NIL(FbRenderer->:r, int64:x, int64:y, bool:shown) neve
 // --- Before drawing
 
 // Whether every command points to something, and no colour is larger than its alpha.
-func:look_at_cmds = FbError(FbRenderer->:r, FbCmdList->:l) never fails {
+func:look_at_cmds = FbError(FbRenderer->:r, FbPages->:pages, FbCmdList->:l) never fails {
     if (l.cmds.count > r.limits.max_cmds) { pass FbError.TooLarge; }
     int64:i = 0i64;
     while (i < l.gradients.count) decreases (l.gradients.count - i) {
@@ -138,8 +137,8 @@ func:look_at_cmds = FbError(FbRenderer->:r, FbCmdList->:l) never fails {
         if ((c.kind != FbPrimKind.GlyphMaskBlit) && (!(raw is_premultiplied(c.color)))) { pass FbError.NotPremultiplied; }
         if (!(raw is_premultiplied(c.border_color))) { pass FbError.NotPremultiplied; }
         if ((c.kind == FbPrimKind.ScrollRect) && (i > 0i64)) { pass FbError.BadCommands; }
-        if ((c.kind == FbPrimKind.AtlasBlit) || (c.kind == FbPrimKind.GlyphMaskBlit)) {
-            int64:p = raw page_place(@r.pages, c.page);
+        if ((c.kind == FbPrimKind.AtlasBlit) || (c.kind == FbPrimKind.GlyphMaskBlit) || (c.kind == FbPrimKind.CoverBlit)) {
+            int64:p = raw page_place(pages, c.page);
             if (p < 0i64) { r.counters.missing_pages = r.counters.missing_pages + 1i64; }
             if (c.no_alpha) {
                 // Only a picture that is there from one end of its box to the other hides what is behind it
@@ -147,8 +146,8 @@ func:look_at_cmds = FbError(FbRenderer->:r, FbCmdList->:l) never fails {
                 if (p >= 0i64) {
                     int64:w = ((raw clamp_coord(c.box.x1)) >> 6i64) - ((raw clamp_coord(c.box.x0)) >> 6i64);
                     int64:h = ((raw clamp_coord(c.box.y1)) >> 6i64) - ((raw clamp_coord(c.box.y0)) >> 6i64);
-                    there = ((r.pages.pages[p].format == FbPageFormat.Bgra8Premul) && (c.src_x >= 0i64) && (c.src_y >= 0i64) && (c.src_x <= r.pages.pages[p].width - w)
-                             && (c.src_y <= r.pages.pages[p].height - h));
+                    there = ((pages.pages[p].format == FbPageFormat.Bgra8Premul) && (c.src_x >= 0i64) && (c.src_y >= 0i64) && (c.src_x <= pages.pages[p].width - w)
+                             && (c.src_y <= pages.pages[p].height - h));
                 }
                 if (!there) { c.no_alpha = false; }
             }
@@ -248,7 +247,7 @@ func:bin_some = int64(TileGrid16->:g, FbCmdList->:l, TileBits->:marked, int64:fr
 };
 
 // Draws what is behind the command `before`, as the cells `q`, into r.source.
-func:draw_behind = bool(FbRenderer->:r, FbCmdList->:l, int64:before, bool:reduced, RectPx:q) never fails {
+func:draw_behind = bool(FbRenderer->:r, FbPages->:pages, FbCmdList->:l, int64:before, bool:reduced, RectPx:q) never fails {
     int64:w = q.x1 - q.x0;
     int64:h = q.y1 - q.y0;
     // The pixels that they are made of: beyond an edge there are the same ones again
@@ -276,7 +275,7 @@ func:draw_behind = bool(FbRenderer->:r, FbCmdList->:l, int64:before, bool:reduce
         while (from < until) decreases (until - from) {
             int64:x = a.x0 >> TILE_SHIFT;
             while (x < columns) decreases (columns - x) {
-                drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, from, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
+                drop draw_tile(@r.painter, pages, l, @r.grid, x, from, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
                 x = x + 1i64;
             }
             int64:top = from << TILE_SHIFT;
@@ -300,7 +299,7 @@ func:draw_behind = bool(FbRenderer->:r, FbCmdList->:l, int64:before, bool:reduce
 fixed int64:BLUR_ROWS = 48i64;          // of a picture that isn't reduced, at once, so that no other of its size is needed
 
 // Makes the part of a backdrop anew that is needed for the pixels `part`.
-func:blur_part = bool(FbRenderer->:r, FbCmdList->:l, int64:which, RectPx:part) never fails {
+func:blur_part = bool(FbRenderer->:r, FbPages->:pages, FbCmdList->:l, int64:which, RectPx:part) never fails {
     int64:sigma = r.painter.backdrops[which].sigma;
     int64:before = r.painter.backdrops[which].cmd;
     bool:reduced = raw blur_is_reduced(sigma);
@@ -319,7 +318,7 @@ func:blur_part = bool(FbRenderer->:r, FbCmdList->:l, int64:which, RectPx:part) n
         int64:h = q.y1 - q.y0;
         drop lengthen(@r.source, w * h);
         drop lengthen(@r.turned, w * h);
-        if (!(raw draw_behind(r, l, before, reduced, q))) { pass false; }
+        if (!(raw draw_behind(r, pages, l, before, reduced, q))) { pass false; }
         if (!(raw blur_and_turn(@r.lines, r.source[0i64...(w * h)], w, h, k, r.turned[0i64...(w * h)]))) { pass false; }
         if (!(raw blur_and_turn(@r.lines, r.turned[0i64...(w * h)], h, w, k, r.source[0i64...(w * h)]))) { pass false; }
         while (y < until) decreases (until - y) {
@@ -334,7 +333,7 @@ func:blur_part = bool(FbRenderer->:r, FbCmdList->:l, int64:which, RectPx:part) n
 };
 
 // Makes the blurred pictures of all layers right again, from the back to the front, and marks what this changes.
-func:blur_backdrops = bool(FbRenderer->:r, FbCmdList->:l) never fails {
+func:blur_backdrops = bool(FbRenderer->:r, FbPages->:pages, FbCmdList->:l) never fails {
     r.counters.blurred_pixels = 0i64;
     int64:n = 0i64;
     int64:i = 0i64;
@@ -369,7 +368,7 @@ func:blur_backdrops = bool(FbRenderer->:r, FbCmdList->:l) never fails {
             if (!(raw pixels_are_empty(part))) {
                 drop note(r, part);
                 r.counters.blurred_pixels = r.counters.blurred_pixels + ((part.x1 - part.x0) * (part.y1 - part.y0));
-                if (!(raw blur_part(r, l, n, part))) { pass false; }
+                if (!(raw blur_part(r, pages, l, n, part))) { pass false; }
             }
             n = n + 1i64;
         }
@@ -426,7 +425,7 @@ func:put_rows<T: FbTarget> = NIL(FbRenderer->:r, T->:t, int64:from, int64:to) ne
 };
 
 // Draws the marked tiles into the frame that is kept. When the target has a buffer (`put`), each row of tiles goes there at once, while it is still in the caches of the processor.
-func:draw_shadow_frame<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l, bool:put) never fails {
+func:draw_shadow_frame<T: FbTarget> = bool(FbRenderer->:r, FbPages->:pages, T->:t, FbCmdList->:l, bool:put) never fails {
     int64:y = 0i64;
     while (y < r.marked.rows) decreases (r.marked.rows - y) {
         // Rows without a mark are only copied
@@ -441,7 +440,7 @@ func:draw_shadow_frame<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l,
             int64:x = raw next_marked(@r.marked, 0i64, y);
             while (x < r.marked.columns) decreases (r.marked.columns - x) {
                 int64:at = ((y << TILE_SHIFT) * r.width) + (x << TILE_SHIFT);
-                drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.shadow[at...r.shadow.count], r.width);
+                drop draw_tile(@r.painter, pages, l, @r.grid, x, y, r.shadow[at...r.shadow.count], r.width);
                 r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
                 x = raw next_marked(@r.marked, x + 1i64, y);
             }
@@ -453,7 +452,7 @@ func:draw_shadow_frame<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l,
 };
 
 // Draws the wanted tiles a row at a time, straight to the target.
-func:draw_to_target<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l) never fails {
+func:draw_to_target<T: FbTarget> = bool(FbRenderer->:r, FbPages->:pages, T->:t, FbCmdList->:l) never fails {
     int64:y = 0i64;
     while (y < r.wanted.rows) decreases (r.wanted.rows - y) {
         int64:until = raw bin_some(@r.grid, l, @r.wanted, y, r.wanted.rows, l.cmds.count);
@@ -461,7 +460,7 @@ func:draw_to_target<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l) ne
         while (y < until) decreases (until - y) {
             int64:x = raw next_marked(@r.wanted, 0i64, y);
             while (x < r.wanted.columns) decreases (r.wanted.columns - x) {
-                drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
+                drop draw_tile(@r.painter, pages, l, @r.grid, x, y, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
                 r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
                 x = raw next_marked(@r.wanted, x + 1i64, y);
             }
@@ -473,13 +472,13 @@ func:draw_to_target<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l) ne
 };
 
 // Draws a frame and has it shown. `damage` is where the commands give anything else than in the frame before, whatever became of that one. A frame that isn't shown costs nothing but the
-// time: what it changed goes to the target with the next.
-pub func:fb_render_frame<T: FbTarget> = FbFrame(FbRenderer->:r, T->:t, FbCmdList->:l, DirtyRegion->:damage) never fails {
+// time: what it changed goes to the target with the next. Renderers of several targets can share their pages.
+pub func:fb_render_frame<T: FbTarget> = FbFrame(FbRenderer->:r, FbPages->:pages, T->:t, FbCmdList->:l, DirtyRegion->:damage) never fails {
     int64:start = raw now_ns();
     TargetSize:size = raw t.size();
     FbError:e = raw take_size(r, size);
     if (e != FbError.None) { pass FbFrame{ err: e, outcome: FrameOutcome.Disconnected }; }
-    e = raw look_at_cmds(r, l);
+    e = raw look_at_cmds(r, pages, l);
     if (e != FbError.None) { pass FbFrame{ err: e, outcome: FrameOutcome.Disconnected }; }
     FbFrame:too_much = FbFrame{ err: FbError.TooLarge, outcome: FrameOutcome.Disconnected };
     r.counters.frames = r.counters.frames + 1i64;
@@ -498,16 +497,16 @@ pub func:fb_render_frame<T: FbTarget> = FbFrame(FbRenderer->:r, T->:t, FbCmdList
     FbLease:lease = raw t.lease();
     if (kept) {
         // The frame is drawn whether there is a buffer for it or not
-        if (!(raw blur_backdrops(r, l))) { r.blank = true; pass too_much; }
+        if (!(raw blur_backdrops(r, pages, l))) { r.blank = true; pass too_much; }
         drop clear_tiles(@r.marked);
         drop mark_region(@r.marked, @r.stale);
         if (lease.ok) { drop union_damage_by_buffer_age(@r.ring, lease.age, @r.wanted); }
-        if (!(raw draw_shadow_frame(r, t, l, lease.ok))) { r.blank = true; pass too_much; }
+        if (!(raw draw_shadow_frame(r, pages, t, l, lease.ok))) { r.blank = true; pass too_much; }
     }
     else if (lease.ok) {
-        if (!(raw blur_backdrops(r, l))) { r.blank = true; pass too_much; }
+        if (!(raw blur_backdrops(r, pages, l))) { r.blank = true; pass too_much; }
         drop union_damage_by_buffer_age(@r.ring, lease.age, @r.wanted);
-        if (!(raw draw_to_target(r, t, l))) { r.blank = true; pass too_much; }
+        if (!(raw draw_to_target(r, pages, t, l))) { r.blank = true; pass too_much; }
     }
     if (kept || lease.ok) {
         drop clear_damage(@r.stale);

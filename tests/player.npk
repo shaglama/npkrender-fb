@@ -62,6 +62,7 @@ pub func:play<T: FbTarget & Watched> = NIL(T->:t, bool:kept, fixed uint8[]:b, in
     FbLimits:limits = DEFAULT_FB_LIMITS;
     limits.retain_shadow = kept;
     FbRenderer:r = raw fb_renderer(limits);
+    FbPages:pages = raw fb_pages(limits);
     FbCmdList:l = raw cmd_list();
     List<int64>:ids = raw list_init::<int64>(8i64);         // of pages, by the numbers that the script gives them
     int64:p = from;
@@ -73,18 +74,18 @@ pub func:play<T: FbTarget & Watched> = NIL(T->:t, bool:kept, fixed uint8[]:b, in
         while ((k < 8i64) && (p + (8i64 * k) + 8i64 <= b.len)) decreases (8i64 - k) { n[k] = raw get64(b, p + (8i64 * k)); k = k + 1i64; }
         pick (what) {
             (1i64) {            // a page: its format, width and height
-                FbPageResult:g = raw fb_page_create(@r.pages, raw page_format(n[0i64]), n[1i64], n[2i64]);
+                FbPageResult:g = raw fb_page_create(@pages, raw page_format(n[0i64]), n[1i64], n[2i64]);
                 drop list_push(@ids, g.page.id);
                 drop answer(raw number_of_error(g.err), g.page.id, 0i64, 0i64, b[0i64...0i64]);
                 p = p + 24i64;
             },
             (2i64) {            // pixels for one: its number, x, y, width, height, stride, how many bytes, and these
-                FbError:e = raw fb_page_write_rect(@r.pages, FbPageId{ id: ids[n[0i64]] }, n[1i64], n[2i64], n[3i64], n[4i64], b[(p + 56i64)...(p + 56i64 + n[6i64])], n[5i64]);
+                FbError:e = raw fb_page_write_rect(@pages, FbPageId{ id: ids[n[0i64]] }, n[1i64], n[2i64], n[3i64], n[4i64], b[(p + 56i64)...(p + 56i64 + n[6i64])], n[5i64]);
                 drop answer(raw number_of_error(e), 0i64, 0i64, 0i64, b[0i64...0i64]);
                 p = p + 56i64 + n[6i64];
             },
             (3i64) {            // one less
-                drop answer(raw number_of_error(raw fb_page_destroy(@r.pages, FbPageId{ id: ids[n[0i64]] })), 0i64, 0i64, 0i64, b[0i64...0i64]);
+                drop answer(raw number_of_error(raw fb_page_destroy(@pages, FbPageId{ id: ids[n[0i64]] })), 0i64, 0i64, 0i64, b[0i64...0i64]);
                 p = p + 8i64;
             },
             (4i64) {
@@ -129,7 +130,7 @@ pub func:play<T: FbTarget & Watched> = NIL(T->:t, bool:kept, fixed uint8[]:b, in
                     if ((g >= 0i64) && (g < ids.count)) { l.cmds[k].page = ids[g]; }
                     k = k + 1i64;
                 }
-                FbFrame:f = raw fb_render_frame(@r, t, @l, @d);
+                FbFrame:f = raw fb_render_frame(@r, @pages, t, @l, @d);
                 o.n = 0i64;
                 FbCounters:c = r.counters;
                 drop put64(o, c.dirty_tiles_rendered);

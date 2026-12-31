@@ -334,6 +334,37 @@ func:draw_picture = NIL(FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r,
     pass NIL;
 };
 
+// An outline whose coverage lies in a page.
+func:draw_cover = NIL(FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+    int64:i = raw page_place(pages, c.page);
+    if (i < 0i64) { pass NIL; }
+    if (pages.pages[i].format != FbPageFormat.R8Unorm) { pass NIL; }
+    PagePart:part = raw part_of_page(pages, i, c, r);
+    if (!part.ok) { pass NIL; }
+    RectPx:q = part.r;
+    int64:w = q.x1 - q.x0;
+    int64:y = q.y0;
+    while (y < q.y1) decreases (q.y1 - y) {
+        int64:at = ((y - ty) * stride) + (q.x0 - tx);
+        int64:from = part.from + ((y - q.y0) * part.stride);
+        uint32[]:row = d[at...(at + w)];
+        uint8[16]:cov = [];
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) { cov[x] = pages.pages[i].cover[from + x]; x = x + 1i64; }
+        RowSpan:s = raw cut_by_clip(l, c.round_clip, y, q.x0, q.x1, RowSpan{ from: q.x0, flat_from: q.x1, flat_to: q.x1, to: q.x1, level: 0i64 }, cov[0i64...w]);
+        if (s.to > s.from) {
+            if (c.paint == FbPaint.Solid) { drop paint_solid(row, q.x0, c.color, s, cov[0i64...w]); }
+            else {
+                uint32[16]:colours = [];
+                drop gradient_colours(l, c.gradient, q.x0, y, colours[0i64...w]);
+                drop paint_colours(row, q.x0, colours[0i64...w], s, cov[0i64...w]);
+            }
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
 func:draw_glyph = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride, bool:linear) never fails {
     int64:i = raw page_place(pages, c.page);
     if (i < 0i64) { pass NIL; }
@@ -401,6 +432,7 @@ func:draw_cmd = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd->
         (FbPrimKind.BoxShadowLut) { if (p.quality != FbQuality.NoBlurNoShadow) { drop draw_shadow(l, c, r, tx, ty, d, stride); } },
         (FbPrimKind.SparseStripSpan) { drop draw_strips(l, c, r, tx, ty, d, stride); },
         (FbPrimKind.AtlasBlit) { drop draw_picture(pages, l, c, r, tx, ty, d, stride); },
+        (FbPrimKind.CoverBlit) { drop draw_cover(pages, l, c, r, tx, ty, d, stride); },
         (FbPrimKind.GlyphMaskBlit) { drop draw_glyph(p, pages, l, c, r, tx, ty, d, stride, linear); },
         (*) { }
     }

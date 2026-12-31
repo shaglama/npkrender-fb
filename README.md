@@ -75,10 +75,11 @@ func:card = uint32() never fails {
     c.color = 4294967295u32;
     drop list_push(@l.cmds, c);
 
-    FbRenderer:r = raw fb_renderer(DEFAULT_FB_LIMITS);                                  // keep both for all frames
+    FbRenderer:r = raw fb_renderer(DEFAULT_FB_LIMITS);                                  // keep these for all frames
+    FbPages:pages = raw fb_pages(DEFAULT_FB_LIMITS);                                    // for pictures and glyphs: none here
     HeadlessTarget:t = raw fb_create_headless(200i64, 120i64, PixelFormat.Bgra8Premul, 0i64, DEFAULT_FB_LIMITS);
     DirtyRegion:d = raw dirty_region(200i64, 120i64);                                   // of the first frame everything is new, whatever this says
-    FbFrame:f = raw fb_render_frame(@r, @t, @l, @d);
+    FbFrame:f = raw fb_render_frame(@r, @pages, @t, @l, @d);
     if (f.err != FbError.None) { pass 0u32; }
     int64:at = 4i64 * ((60i64 * 200i64) + 100i64);
     pass (t.memory[at] => uint32) | ((t.memory[at + 1i64] => uint32) << 8u32) | ((t.memory[at + 2i64] => uint32) << 16u32) | ((t.memory[at + 3i64] => uint32) << 24u32);
@@ -92,11 +93,12 @@ func:kiosk = bool() never fails {
     DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms("/dev/dri/card0", DEFAULT_DRM_OPTIONS);
     if (t.fault != DrmFault.None) { pass false; }
     FbRenderer:r = raw fb_renderer(DEFAULT_FB_LIMITS);
+    FbPages:pages = raw fb_pages(DEFAULT_FB_LIMITS);
     FbCmdList:l = raw cmd_list();
     DirtyRegion:d = raw dirty_region(t.width, t.height);
     int64:n = 0i64;
     while (raw picture(n, @l, @d)) unbounded {
-        FbFrame:f = raw fb_render_frame(@r, @t, @l, @d);
+        FbFrame:f = raw fb_render_frame(@r, @pages, @t, @l, @d);
         if (f.err != FbError.None) { break; }
         // Wait with poll or epoll until fb_drm_event_fd(@t) can be read. A frame that came too early was not lost: what it changed is shown with the next
         while ((raw fb_drm_dispatch_events(@t)) == 0i64) unbounded { if (t.pending == 0i64) { break; } }
@@ -113,7 +115,7 @@ func:kiosk = bool() never fails {
 | :--- | :--- |
 | Commands | `FbCmdList`, `cmd_list`, `clear_cmds`, `FbPrimCmd`, `NO_CMD`, `FbGradient`, `build_gradient_ramp_1024`, `RoundClip`, `flatten_path_to_strips_q6`, `strips_to_mask` |
 | Frames | `fb_renderer`, `fb_render_frame`, `DirtyRegion`, `add_damage`, `fb_set_quality`, `fb_set_cursor`, `fb_move_cursor`, `fb_forget`, `FbCounters` in `counters` of the renderer |
-| Pages | `fb_page_create`, `fb_page_write_rect`, `fb_page_destroy`, each with `pages` of the renderer |
+| Pages | `fb_pages`, `fb_page_create`, `fb_page_write_rect`, `fb_page_destroy`. Renderers of several windows can share them |
 | Memory | `fb_create_headless`, `fb_open_raw`, and your own by the trait `FbTarget` |
 | Windows | `fb_create_shm_pool`, `fb_pool_fd`, `fb_pool_bytes`, `fb_pool_slot`, `fb_pool_acquire`, `fb_pool_mark_submitted`, `fb_pool_mark_released`, `fb_pool_resize`, `fb_pool_retire`, `fb_pool_close` |
 | Screens | `fb_open_drm_kms`, `fb_open_drm_kms_from_fd`, `fb_drm_event_fd`, `fb_drm_dispatch_events`, `fb_drm_pause`, `fb_drm_resume`, `fb_drm_rescan_outputs`, `fb_drm_set_mode`, `fb_drm_close`, `fb_drm_scanout_formats`, `fb_drm_import_dmabuf`, `fb_drm_present_imported`, `fb_drm_remove_imported`, `fb_open_fbdev`, `fb_fbdev_close`, `fb_emergency_text_mode` |

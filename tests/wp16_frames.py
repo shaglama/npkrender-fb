@@ -85,7 +85,7 @@ def in_parts(seed: int) -> tuple[int, int]:
             part[:] = premultiplied(rng, 12, 9, 1) if kind != "R8Unorm" else rng.randrange(256)
             script.write(number, x, y, part)
             pages = [*pages[:number], (kind, new), *pages[number + 1:]]
-            damage = [damage_of(scene, i) for i, c in enumerate(scene.cmds) if c.kind in ("AtlasBlit", "GlyphMaskBlit") and c.page == number]
+            damage = [damage_of(scene, i) for i, c in enumerate(scene.cmds) if c.kind in ("AtlasBlit", "GlyphMaskBlit", "CoverBlit") and c.page == number]
         else:
             scene, damage = changed(rng, scene)
         script.frame(scene, damage)

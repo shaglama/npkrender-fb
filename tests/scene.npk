@@ -12,8 +12,8 @@ fixed int64:GRADIENT_BYTES = 96i64;
 func:kind_of = FbPrimKind(int64:k) pure never fails {
     pick (k) {
         (0i64) { pass FbPrimKind.OpaqueRect; }, (1i64) { pass FbPrimKind.RRectSdf; }, (2i64) { pass FbPrimKind.BoxShadowLut; }, (3i64) { pass FbPrimKind.SparseStripSpan; },
-        (4i64) { pass FbPrimKind.AtlasBlit; }, (5i64) { pass FbPrimKind.GlyphMaskBlit; }, (6i64) { pass FbPrimKind.PushClip; }, (7i64) { pass FbPrimKind.PushLayer; },
-        (8i64) { pass FbPrimKind.PushMask; }, (9i64) { pass FbPrimKind.Pop; }, (*) { pass FbPrimKind.ScrollRect; }
+        (4i64) { pass FbPrimKind.AtlasBlit; }, (5i64) { pass FbPrimKind.GlyphMaskBlit; }, (6i64) { pass FbPrimKind.CoverBlit; }, (7i64) { pass FbPrimKind.PushClip; },
+        (8i64) { pass FbPrimKind.PushLayer; }, (9i64) { pass FbPrimKind.PushMask; }, (10i64) { pass FbPrimKind.Pop; }, (*) { pass FbPrimKind.ScrollRect; }
     }
 };
 

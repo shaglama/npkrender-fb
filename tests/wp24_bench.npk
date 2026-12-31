@@ -34,9 +34,9 @@ struct:Editor = { FbCmdList:l; int64:width; int64:height; int64:page; int64:seed
 func:next = int64(int64:v) pure never fails { pass ((v * 1103515245i64) + 12345i64) & 2147483647i64; };
 
 // A page of letters that nobody can read, but which have as many pixels and as many edges as real ones.
-func:make_letters = NIL(FbRenderer->:r, Editor->:e) never fails {
+func:make_letters = NIL(FbPages->:pages, Editor->:e) never fails {
     int64:w = CELL_W * GLYPHS;
-    FbPageResult:p = raw fb_page_create(@r.pages, FbPageFormat.R8Unorm, w, LINE_H);
+    FbPageResult:p = raw fb_page_create(pages, FbPageFormat.R8Unorm, w, LINE_H);
     e.page = p.page.id;
     buffer:b = buffer_new(w * LINE_H);
     int64:v = 7i64;
@@ -62,7 +62,7 @@ func:make_letters = NIL(FbRenderer->:r, Editor->:e) never fails {
         }
         g = g + 1i64;
     }
-    discard(raw fb_page_write_rect(@r.pages, p.page, 0i64, 0i64, w, LINE_H, b[0i64...b.len], w));
+    discard(raw fb_page_write_rect(pages, p.page, 0i64, 0i64, w, LINE_H, b[0i64...b.len], w));
     pass NIL;
 };
 
@@ -168,9 +168,10 @@ func:measure = NIL(int64:how, int64:width, int64:height, int64:frames, bool:kept
     FbLimits:limits = DEFAULT_FB_LIMITS;
     limits.retain_shadow = kept;
     FbRenderer:r = raw fb_renderer(limits);
+    FbPages:pages = raw fb_pages(limits);
     HeadlessTarget:t = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, limits);
     Editor:e = Editor{ l: raw cmd_list(), width: width, height: height, page: 0i64, seed: 1i64 };
-    drop make_letters(@r, @e);
+    drop make_letters(@pages, @e);
     DirtyRegion:d = raw dirty_region(width, height);
     List<uint32>:a = raw list_init::<uint32>(is (how >= 4i64) : width * height : 1i64);
     List<uint32>:b = raw list_init::<uint32>(is (how >= 4i64) : width * height : 1i64);
@@ -211,7 +212,7 @@ func:measure = NIL(int64:how, int64:width, int64:height, int64:frames, bool:kept
         if (how == 3i64) { drop damage_everything(@d); }
         if (how < 4i64) { drop make(@e, first, 20i64, typed, caret); }
         int64:start = raw used_ns();
-        if (how < 4i64) { FbFrame:f = raw fb_render_frame(@r, @t, @e.l, @d); if (f.err != FbError.None) { drop put64(o, -1i64); } }
+        if (how < 4i64) { FbFrame:f = raw fb_render_frame(@r, @pages, @t, @e.l, @d); if (f.err != FbError.None) { drop put64(o, -1i64); } }
         if (how == 4i64) { drop copy_frame(a[0i64...a.count], b[0i64...b.count]); }
         if (how == 5i64) { discard(mcpy((a[0i64...a.count].ptr) =>! wild uint32->, (b[0i64...b.count].ptr) =>! wild uint32->, 4i64 * a.count)); }
         int64:time = (raw used_ns()) - start;
@@ -229,15 +230,15 @@ func:measure = NIL(int64:how, int64:width, int64:height, int64:frames, bool:kept
 // Whether a frame of the scrolled page is the same as one that is drawn from nothing.
 func:same = bool(int64:width, int64:height) never fails {
     FbRenderer:r = raw fb_renderer(DEFAULT_FB_LIMITS);
+    FbPages:pages = raw fb_pages(DEFAULT_FB_LIMITS);
     FbRenderer:q = raw fb_renderer(DEFAULT_FB_LIMITS);
     HeadlessTarget:t = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, DEFAULT_FB_LIMITS);
     HeadlessTarget:u = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, DEFAULT_FB_LIMITS);
     Editor:e = Editor{ l: raw cmd_list(), width: width, height: height, page: 0i64, seed: 1i64 };
-    drop make_letters(@r, @e);
-    drop make_letters(@q, @e);
+    drop make_letters(@pages, @e);
     DirtyRegion:d = raw dirty_region(width, height);
     drop make(@e, 0i64, 20i64, 20i64, true);
-    discard(raw fb_render_frame(@r, @t, @e.l, @d));
+    discard(raw fb_render_frame(@r, @pages, @t, @e.l, @d));
     drop clear_cmds(@e.l);
     FbPrimCmd:c = NO_CMD;
     c.kind = FbPrimKind.ScrollRect;
@@ -247,8 +248,8 @@ func:same = bool(int64:width, int64:height) never fails {
     drop add_damage(@d, raw line_box(@e, 20i64));
     drop add_damage(@d, raw line_box(@e, 17i64));
     drop make(@e, 3i64, 20i64, 20i64, true);
-    discard(raw fb_render_frame(@r, @t, @e.l, @d));
-    discard(raw fb_render_frame(@q, @u, @e.l, @d));
+    discard(raw fb_render_frame(@r, @pages, @t, @e.l, @d));
+    discard(raw fb_render_frame(@q, @pages, @u, @e.l, @d));
     int64:i = 0i64;
     while (i < t.memory.count) decreases (t.memory.count - i) {
         if (t.memory[i] != u.memory[i]) { pass false; }

@@ -331,7 +331,7 @@ class Picture:
         cut = np.full((h, w), 255) if c.round_clip < 0 else self.box(*self.scene.round_clips[c.round_clip])
         whole = [math.floor(v) for v in c.box]
         on = (self.px > whole[0]) & (self.px < whole[2]) & (self.py > whole[1]) & (self.py < whole[3])
-        colours = self.colours(c) if c.kind in ("OpaqueRect", "RRectSdf", "SparseStripSpan") else split(np.array([[c.color]]))
+        colours = self.colours(c) if c.kind in ("OpaqueRect", "RRectSdf", "SparseStripSpan", "CoverBlit") else split(np.array([[c.color]]))
         if c.kind == "OpaqueRect":
             cov = np.where(on, 255, 0)
         elif c.kind == "RRectSdf":
@@ -350,11 +350,11 @@ class Picture:
                 cov = rounded((255 - cov) * self.box(c.box, c.radii))
         elif c.kind == "SparseStripSpan":
             cov = self.outline(i)
-        elif c.kind in ("AtlasBlit", "GlyphMaskBlit"):
+        elif c.kind in ("AtlasBlit", "GlyphMaskBlit", "CoverBlit"):
             if c.page is None or self.pages[c.page] is None:
                 return
             kind, page = self.pages[c.page]
-            if (kind == "Bgra8Premul") != (c.kind == "AtlasBlit"):
+            if (kind == "Bgra8Premul") != (c.kind == "AtlasBlit") or c.kind == "CoverBlit" and kind != "R8Unorm":
                 return
             x, y = (self.px - 0.5).astype(int) - whole[0] + c.source[0], (self.py - 0.5).astype(int) - whole[1] + c.source[1]
             there = on & (x < page.shape[1]) & (y < page.shape[0])
@@ -365,6 +365,8 @@ class Picture:
                 if any(c.radii):
                     cov = np.where(there, self.box(c.box, c.radii), 0)
                 cov = rounded(cov * c.opacity) if c.round_clip < 0 else cov
+            elif c.kind == "CoverBlit":
+                cov = np.where(there, taken, 0).astype(int)
             else:
                 self.text(c, d, taken, np.where(inside & there, cut, 0), kind, linear)
                 return

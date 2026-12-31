@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field, replace
 import struct
 
-KINDS = ["OpaqueRect", "RRectSdf", "BoxShadowLut", "SparseStripSpan", "AtlasBlit", "GlyphMaskBlit", "PushClip", "PushLayer", "PushMask", "Pop", "ScrollRect"]
+KINDS = ["OpaqueRect", "RRectSdf", "BoxShadowLut", "SparseStripSpan", "AtlasBlit", "GlyphMaskBlit", "CoverBlit", "PushClip", "PushLayer", "PushMask", "Pop", "ScrollRect"]
 BLENDS = ["SrcOver", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color",
           "Luminosity", "Plus"]
 EVERYWHERE = -262144, -262144, 262144, 262144

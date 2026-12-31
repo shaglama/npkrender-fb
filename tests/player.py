@@ -171,7 +171,7 @@ def some_scene(rng: random.Random, w: int, h: int, pages: list, blur: bool = Fal
 
     def add(depth: int, layer: bool) -> None:
         for _ in range(rng.randrange(1, many)):
-            kind = rng.choice(["OpaqueRect", "OpaqueRect", "RRectSdf", "RRectSdf", "BoxShadowLut", "AtlasBlit", "GlyphMaskBlit", "GlyphMaskBlit", "SparseStripSpan", "Push", "Push"])
+            kind = rng.choice(["OpaqueRect", "OpaqueRect", "RRectSdf", "RRectSdf", "BoxShadowLut", "AtlasBlit", "GlyphMaskBlit", "GlyphMaskBlit", "CoverBlit", "SparseStripSpan", "Push", "Push"])
             clip = EVERYTHING if rng.random() < 0.8 else tuple(round(v) for v in some_rect())
             if area:
                 clip = both(clip, area)
@@ -199,6 +199,10 @@ def some_scene(rng: random.Random, w: int, h: int, pages: list, blur: bool = Fal
                 x, y = more["box"][:2]
                 x, y, page = round(x), round(y), rng.randrange(2)
                 more |= dict(box=(x, y, x + rng.randrange(5, 60), y + rng.randrange(5, 40)), page=page, source=(rng.randrange(20), rng.randrange(20)), color=some_color(rng, False))
+            elif kind == "CoverBlit":
+                x, y = more["box"][:2]
+                x, y = round(x), round(y)
+                more |= paint | dict(box=(x, y, x + rng.randrange(5, 60), y + rng.randrange(5, 40)), page=rng.choice((0, 0, 0, 1)), source=(rng.randrange(20), rng.randrange(20)))
             elif kind == "SparseStripSpan":
                 more |= paint
                 scene.paths.append((len(scene.cmds), rng.randrange(2), some_path(rng, more["box"])))
