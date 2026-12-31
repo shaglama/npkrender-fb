@@ -118,7 +118,7 @@ for name, (other, lacks, fault) in bad.items():
     [(frame, *said)] = play(program, [((lacks, 0, 1), On(device(**(good | other)), script))])
     assert frame.err == "BadArgument" and said == [fault, 0, 0, 0], (name, frame.err, said)
 assert play(program, [((0, 0, 1), On(device(**good), script))])[0][1:] == [0, 1, 1, 0]             # and one that can is open
-# Files that are no screens, and paths without an end
+# Files that are no screens, and none at all
 [(a, b, c, d, _)] = program.batch([], [(0, 0, 0, 0, 0, 1, b"")], both=True)
 assert (a, b, c, d) == (1, 1, -1, -1)
 program.no_floats()

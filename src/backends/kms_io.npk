@@ -35,11 +35,18 @@ fixed int64:PRIVATE_AND_EMPTY = 34i64;      // MAP_PRIVATE | MAP_ANONYMOUS
 
 pub struct:SysKms = { int64:handle; bool:own; };        // -1 for none
 
-// `path` ends with a 0.
-pub func:sys_open = SysKms(uint8[]:path) never fails {
-    if (path.len < 2i64) { pass SysKms{ handle: -1i64, own: false }; }
-    if (path[path.len - 1i64] != 0u8) { pass SysKms{ handle: -1i64, own: false }; }
-    pass SysKms{ handle: sys(SYS_OPENAT, CURRENT_FOLDER, path.ptr, OPEN_FLAGS, 0i64) ?| -1i64, own: true };
+// A device by its path, of up to 255 bytes.
+pub func:sys_open = SysKms(string:path) never fails {
+    uint8[256]:b = [];                                  // with a 0 behind it, as the kernel wants
+    fixed uint8[]:p = string_bytes(path);
+    if ((p.len < 1i64) || (p.len > 255i64)) { pass SysKms{ handle: -1i64, own: false }; }
+    int64:i = 0i64;
+    while (i < p.len) decreases (p.len - i) {
+        if (p[i] == 0u8) { pass SysKms{ handle: -1i64, own: false }; }
+        b[i] = p[i];
+        i = i + 1i64;
+    }
+    pass SysKms{ handle: sys(SYS_OPENAT, CURRENT_FOLDER, b[0i64...256i64].ptr, OPEN_FLAGS, 0i64) ?| -1i64, own: true };
 };
 
 // A file that somebody else has opened, as logind does, and closes again.

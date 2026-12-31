@@ -213,7 +213,7 @@ impl:<T: KmsIo>:DrmKmsTarget<T>:FbTarget = {
     func:put = NIL(DrmKmsTarget<T>->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
         if ((self.current < 0i64) || (self.current >= 3i64)) { pass NIL; }
         DumbBuffer:b = self.buffers[self.current];
-        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: b.pitch, offset: 0i64 };
+        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: b.pitch, offset: 0i64, words: true };
         drop write_rows(b, d, pixels, stride, x, y, width, height);
         pass NIL;
     };

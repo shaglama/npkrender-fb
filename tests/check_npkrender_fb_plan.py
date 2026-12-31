@@ -3,6 +3,7 @@
 them, each gate belongs to one, every port has what it offers, and nothing under src/ works with floating point, and only src/backends calls the system, but for the clock
 of the counters."""
 
+import json
 from pathlib import Path
 import re
 
@@ -62,6 +63,12 @@ assert there <= tree, f"not in the file tree: {sorted(there - tree)}"
 assert there <= set(owner), f"without a work package: {sorted(there - set(owner))}"
 suites = {f"tests/{p.name}" for p in (ROOT / "tests").glob("wp*")}
 assert suites <= set(owner), f"without a work package: {sorted(suites - set(owner))}"
+
+# --- The milestones: every gate, and the sums of the pictures
+milestones = (ROOT / "roadmap/MILESTONES.md").read_text()
+assert set(re.findall(r"^\| .*?\|", milestones, re.M)) and {g for line in re.findall(r"^\| (`AT-FB-.*?) \|", milestones, re.M) for g in re.findall(r"AT-FB-\d\d", line)} == gates
+sums = {name[3:].capitalize(): of["picture"][:16] for name, of in json.loads((ROOT / "tests/golden.json").read_text()).items()}
+assert dict(re.findall(r"^\| ([A-Z][^|]*?) \| `([0-9a-f]{16})` \|$", milestones, re.M)) == sums, "the sums of the pictures are others now"
 
 # --- What the library may not have
 for path in (ROOT / "src").rglob("*.npk"):

@@ -19,12 +19,13 @@ pub struct:TileGrid16 = {
     List<int64>:mates;              // for a command that opens or closes a group, the other one, and -1 for one that has none
     List<int64>:groups;             // those that are open
     List<int32>:depths;             // how many groups are around a command
+    int64:matched;                  // for how many commands
     int64:culled;                   // how many commands were left out in tiles that they touch
 };
 
 pub func:tile_grid = TileGrid16() never fails {
     pass TileGrid16{ columns: 0i64, row_from: 0i64, row_to: 0i64, heads: raw list_init::<int32>(64i64), closed: raw list_init::<uint8>(64i64), nodes: raw list_init::<TileNode>(256i64),
-                     clips: raw list_init::<RectPx>(16i64), mates: raw list_init::<int64>(16i64), groups: raw list_init::<int64>(8i64), depths: raw list_init::<int32>(16i64), culled: 0i64 };
+                     clips: raw list_init::<RectPx>(16i64), mates: raw list_init::<int64>(16i64), groups: raw list_init::<int64>(8i64), depths: raw list_init::<int32>(16i64), matched: 0i64, culled: 0i64 };
 };
 
 pub func:opens_group = bool(FbPrimKind:k) pure never fails { pass ((k == FbPrimKind.PushClip) || (k == FbPrimKind.PushLayer) || (k == FbPrimKind.PushMask)); };
@@ -33,7 +34,7 @@ pub func:opens_group = bool(FbPrimKind:k) pure never fails { pass ((k == FbPrimK
 pub func:shadow_reach = int64(int64:sigma) pure never fails { pass (3i64 * (raw clamp_coord(is (sigma > 0i64) : sigma : 0i64))) + 64i64; };
 
 // The pixels that a command may change, without its clip.
-pub func:cmd_bounds = RectPx(FbPrimCmd:c) pure never fails {
+pub func:cmd_bounds = RectPx(FbPrimCmd->:c) never fails {
     pick (c.kind) {
         (FbPrimKind.BoxShadowLut) {
             if (c.inset) { pass (raw pixels_of(c.box)); }
@@ -64,7 +65,7 @@ func:contains = bool(RectPx:r, RectPx:t) pure never fails { pass ((r.x0 <= t.x0)
 #[derive(Copy)]
 struct:Core = { RectPx:wide; RectPx:high; };
 
-func:opaque_core = Core(FbCmdList->:l, FbPrimCmd:c) never fails {
+func:opaque_core = Core(FbCmdList->:l, FbPrimCmd->:c) never fails {
     Core:none = Core{ wide: NO_PIXELS, high: NO_PIXELS };
     if (c.round_clip >= 0i64) { pass none; }
     if (c.kind == FbPrimKind.AtlasBlit) {
@@ -100,25 +101,28 @@ func:opaque_core = Core(FbCmdList->:l, FbPrimCmd:c) never fails {
 
 // Finds the groups, and cuts the clip of every command to those of the groups around it. False when a Pop has no beginning, a beginning no Pop, or too many are inside of each other.
 pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) never fails {
-    drop list_clear(@g.clips);
-    drop list_clear(@g.mates);
-    drop list_clear(@g.groups);
-    drop list_clear(@g.depths);
     int64:n = l.cmds.count;
+    drop list_clear(@g.groups);
+    while (g.clips.count < n) decreases (n - g.clips.count) {
+        drop list_push(@g.clips, NO_PIXELS);
+        drop list_push(@g.mates, -1i64);
+        drop list_push(@g.depths, 0i32);
+    }
+    g.matched = n;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        FbPrimCmd:c = l.cmds[i];
+        FbPrimKind:kind = l.cmds[i].kind;
         int64:depth = g.groups.count;
-        RectPx:clip = raw common_pixels(c.clip, ALL_PIXELS);
+        RectPx:clip = raw common_pixels(l.cmds[i].clip, ALL_PIXELS);
         if (depth > 0i64) {
             int64:around = g.groups[depth - 1i64];
             // A mask hides its layer where nothing of the mask is, too: only what is in it is cut to its clip
-            if (c.kind == FbPrimKind.PushMask) { clip = ALL_PIXELS; }
+            if (kind == FbPrimKind.PushMask) { clip = ALL_PIXELS; }
             else if (l.cmds[around].kind == FbPrimKind.PushMask) { clip = raw common_pixels(clip, l.cmds[around].clip); }
             clip = raw common_pixels(clip, g.clips[around]);
         }
         int64:mate = -1i64;
-        if (c.kind == FbPrimKind.Pop) {
+        if (kind == FbPrimKind.Pop) {
             if (depth == 0i64) { pass false; }
             mate = g.groups[depth - 1i64];
             discard(raw list_pop(@g.groups));
@@ -126,20 +130,20 @@ pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) n
             clip = g.clips[mate];
             depth = depth - 1i64;
         }
-        else if (raw opens_group(c.kind)) {
+        else if (raw opens_group(kind)) {
             if (depth >= most_nested) { pass false; }
             // What is cut is nowhere outside of the box
-            if (c.kind == FbPrimKind.PushClip) { clip = raw common_pixels(clip, raw cmd_bounds(c)); }
+            if (kind == FbPrimKind.PushClip) { clip = raw common_pixels(clip, raw cmd_bounds(@l.cmds[i])); }
             // A mask is for the layer that it is in
-            if (c.kind == FbPrimKind.PushMask) {
+            if (kind == FbPrimKind.PushMask) {
                 if (depth == 0i64) { pass false; }
                 if (l.cmds[g.groups[depth - 1i64]].kind != FbPrimKind.PushLayer) { pass false; }
             }
             drop list_push(@g.groups, i);
         }
-        drop list_push(@g.clips, clip);
-        drop list_push(@g.mates, mate);
-        drop list_push(@g.depths, depth =>! int32);
+        g.clips[i] = clip;
+        g.mates[i] = mate;
+        g.depths[i] = depth =>! int32;
         i = i + 1i64;
     }
     pass (g.groups.count == 0i64);
@@ -164,29 +168,35 @@ pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, Til
         g.closed[i] = 0u8;
         i = i + 1i64;
     }
-    if (g.clips.count != l.cmds.count) { pass false; }
-    RectPx:target = RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height };
+    if (g.matched != l.cmds.count) { pass false; }
+    // Nothing outside of the marked tiles is looked at
+    RectPx:used = raw marked_box(marked, g.row_from, g.row_to);
+    RectPx:target = raw common_pixels(RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height },
+                                      RectPx{ x0: used.x0 << TILE_SHIFT, y0: used.y0 << TILE_SHIFT, x1: used.x1 << TILE_SHIFT, y1: used.y1 << TILE_SHIFT });
+    if (raw pixels_are_empty(target)) { pass true; }
     i = is (before < l.cmds.count) : before : l.cmds.count;
     while (i > 0i64) decreases i {
         i = i - 1i64;
-        FbPrimCmd:c = l.cmds[i];
-        RectPx:r = raw common_pixels(target, raw common_pixels(g.clips[i], raw cmd_bounds(c)));
+        RectPx:r = raw common_pixels(target, raw common_pixels(g.clips[i], raw cmd_bounds(@l.cmds[i])));
         if (raw pixels_are_empty(r)) { continue; }
-        bool:opens = raw opens_group(c.kind);
+        FbPrimKind:kind = l.cmds[i].kind;
+        bool:opens = raw opens_group(kind);
         if (opens && (g.mates[i] >= before)) { continue; }
         int32:mate = g.mates[i] =>! int32;
         // An empty layer or clip is as if it weren't there. An empty mask hides everything, and a blurred backdrop is seen without anything on it
-        bool:may_go = ((c.kind == FbPrimKind.PushClip) || ((c.kind == FbPrimKind.PushLayer) && (c.sigma <= 0i64)));
+        bool:may_go = ((kind == FbPrimKind.PushClip) || ((kind == FbPrimKind.PushLayer) && (l.cmds[i].sigma <= 0i64)));
+        bool:covers = false;
         Core:core = Core{ wide: NO_PIXELS, high: NO_PIXELS };
-        if ((g.depths[i] == 0i32) && (!opens) && (c.kind != FbPrimKind.Pop)) { core = raw opaque_core(l, c); }
-        bool:covers = ((!(raw pixels_are_empty(core.wide))) || (!(raw pixels_are_empty(core.high))));
-        core.wide = raw common_pixels(core.wide, g.clips[i]);
-        core.high = raw common_pixels(core.high, g.clips[i]);
-        int64:x0 = raw tile_from(r.x0, g.columns);
-        int64:x1 = raw tile_from(r.x1 + TILE - 1i64, g.columns);
-        int64:y = raw tile_from(r.y0, g.row_to);
-        if (y < g.row_from) { y = g.row_from; }
-        int64:y1 = raw tile_from(r.y1 + TILE - 1i64, g.row_to);
+        if ((g.depths[i] == 0i32) && ((kind == FbPrimKind.OpaqueRect) || (kind == FbPrimKind.RRectSdf) || (kind == FbPrimKind.AtlasBlit))) {
+            core = raw opaque_core(l, @l.cmds[i]);
+            core.wide = raw common_pixels(core.wide, g.clips[i]);
+            core.high = raw common_pixels(core.high, g.clips[i]);
+            covers = ((!(raw pixels_are_empty(core.wide))) || (!(raw pixels_are_empty(core.high))));
+        }
+        int64:x0 = r.x0 >> TILE_SHIFT;
+        int64:x1 = (r.x1 + TILE - 1i64) >> TILE_SHIFT;
+        int64:y = r.y0 >> TILE_SHIFT;
+        int64:y1 = (r.y1 + TILE - 1i64) >> TILE_SHIFT;
         while (y < y1) decreases (y1 - y) {
             int64:x = x0;
             while (x < x1) decreases (x1 - x) {
@@ -203,7 +213,9 @@ pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, Til
                             g.heads[t] = g.nodes.count =>! int32;
                             drop list_push(@g.nodes, TileNode{ cmd: i =>! int32, next: head =>! int32 });
                             if (covers) {
-                                RectPx:here = raw common_pixels(target, RectPx{ x0: x << TILE_SHIFT, y0: y << TILE_SHIFT, x1: (x + 1i64) << TILE_SHIFT, y1: (y + 1i64) << TILE_SHIFT });
+                                // The whole tile, but for what of it is outside of the target
+                                RectPx:here = raw common_pixels(RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height },
+                                                                RectPx{ x0: x << TILE_SHIFT, y0: y << TILE_SHIFT, x1: (x + 1i64) << TILE_SHIFT, y1: (y + 1i64) << TILE_SHIFT });
                                 if ((raw contains(core.wide, here)) || (raw contains(core.high, here))) { g.closed[t] = 1u8; }
                             }
                         }

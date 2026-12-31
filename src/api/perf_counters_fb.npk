@@ -11,11 +11,12 @@ pub struct:FbCounters = {
     int64:blurred_pixels;               // for which something behind a layer was blurred
     int64:missing_pages;                // commands that drew nothing because their page is gone
     int64:raster_ns;                    // drawing, with everything before it
-    int64:present_ns;                   // from asking for a buffer to showing it
+    int64:present_ns;                   // copying to the buffer, and showing it
+    int64:put_ns;                       // of that, copying
 };
 
 pub fixed FbCounters:NO_COUNTS = FbCounters{ frames: 0i64, dirty_tiles_rendered: 0i64, tiles_culled_opaque: 0i64, tiles_copied: 0i64, scanout_bytes_streamed: 0i64, blurred_pixels: 0i64,
-                                             missing_pages: 0i64, raster_ns: 0i64, present_ns: 0i64 };
+                                             missing_pages: 0i64, raster_ns: 0i64, present_ns: 0i64, put_ns: 0i64 };
 
 fixed int64:SYS_CLOCK_GETTIME = 228i64;
 fixed int64:CLOCK_MONOTONIC = 1i64;

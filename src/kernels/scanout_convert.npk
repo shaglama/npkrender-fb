@@ -84,6 +84,31 @@ pub func:flush_row_to_scanout = bool(fixed uint32[]:s, PixelFormat:f, BitfieldLa
     pass true;
 };
 
+// The same for pixels of four bytes with a name, whole pixels at a time.
+pub func:flush_words_to_scanout = bool(fixed uint32[]:s, PixelFormat:f, uint32[]:out) never fails {
+    int64:n = s.len;
+    if (out.len != n) { pass false; }
+    int64:i = 0i64;
+    pick (f) {
+        (PixelFormat.Bgra8Premul, PixelFormat.Argb8888) { while (i < n) decreases (n - i) { out[i] = s[i]; i = i + 1i64; } },
+        (PixelFormat.Xrgb8888) { while (i < n) decreases (n - i) { out[i] = s[i] | 4278190080u32; i = i + 1i64; } },
+        (PixelFormat.Abgr8888, PixelFormat.Xbgr8888) {
+            uint32:more = is (f == PixelFormat.Xbgr8888) : 4278190080u32 : 0u32;
+            while (i < n) decreases (n - i) {
+                uint32:c = s[i];
+                out[i] = (c & 4278255360u32) | ((c >> 16u32) & 255u32) | ((c & 255u32) << 16u32) | more;
+                i = i + 1i64;
+            }
+        },
+        (*) { pass false; }
+    }
+    pass true;
+};
+
+func:has_words = bool(ScanoutDesc:d) pure never fails {
+    pass (d.words && ((d.pitch & 3i64) == 0i64) && ((d.offset & 3i64) == 0i64) && (d.layout.bytes == 4i64) && (d.format != PixelFormat.Bitfield));
+};
+
 // A rectangle of pixels, whose rows are `stride` pixels apart, to where it belongs in the target: from (x, y) on. False when it doesn't fit into one of both.
 pub func:flush_tile_to_scanout = bool(fixed uint32[]:pixels, int64:stride, int64:width, int64:height, ScanoutDesc:d, int64:x, int64:y, uint8[]:target) never fails {
     if ((width < 0i64) || (height < 0i64) || (stride < width) || (stride > MOST_PITCH) || (height > MOST_SIDE)) { pass false; }
@@ -92,6 +117,13 @@ pub func:flush_tile_to_scanout = bool(fixed uint32[]:pixels, int64:stride, int64
     if ((x < 0i64) || (y < 0i64) || (x > d.width) || (y > d.height) || (width > d.width - x) || (height > d.height - y)) { pass false; }
     if (((height - 1i64) * stride) + width > pixels.len) { pass false; }
     int64:row = 0i64;
+    bool:words = raw has_words(d);
+    while (words && (row < height)) decreases (height - row) {
+        int64:at = d.offset + ((y + row) * d.pitch) + (4i64 * x);
+        uint32[]:out = #wild_slice<uint32>((target[at...(at + (4i64 * width))].ptr) =>! wild uint32->, width);
+        if (!(raw flush_words_to_scanout(pixels[(row * stride)...((row * stride) + width)], d.format, out))) { pass false; }
+        row = row + 1i64;
+    }
     while (row < height) decreases (height - row) {
         int64:at = d.offset + ((y + row) * d.pitch) + (x * d.layout.bytes);
         if (!(raw flush_row_to_scanout(pixels[(row * stride)...((row * stride) + width)], d.format, d.layout, x, y + row, target[at...(at + (width * d.layout.bytes))]))) { pass false; }

@@ -28,6 +28,7 @@ pub struct:ScanoutDesc = {
     int64:height;
     int64:pitch;                // from one row to the next, in bytes
     int64:offset;               // of the first pixel in the memory
+    bool:words;                 // the memory begins at a multiple of 4 bytes, so that a pixel of 4 can be written at once
 };
 
 pub func:layout_of = BitfieldLayout(PixelFormat:f) pure never fails {

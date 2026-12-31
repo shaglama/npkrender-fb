@@ -10,7 +10,7 @@ use "../kernels/scanout_convert.npk".*;
 
 fixed ScanoutDesc:NO_SCANOUT = ScanoutDesc{ format: PixelFormat.Bgra8Premul,
     layout: BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 },
-    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64 };
+    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64, words: false };
 
 // --- Bytes of its own
 
@@ -29,7 +29,7 @@ pub func:fb_create_headless = HeadlessTarget(int64:width, int64:height, PixelFor
 pub func:fb_create_headless_as = HeadlessTarget(int64:width, int64:height, PixelFormat:format, BitfieldLayout:layout, int64:pitch, FbLimits:limits) never fails {
     HeadlessTarget:t = HeadlessTarget{ desc: NO_SCANOUT, memory: raw list_init::<uint8>(1i64), known: false };
     if ((width < 1i64) || (height < 1i64) || (width > MOST_SIDE) || (height > MOST_SIDE)) { pass t; }
-    ScanoutDesc:d = ScanoutDesc{ format: format, layout: layout, width: width, height: height, pitch: is (pitch == 0i64) : width * 4i64 : pitch, offset: 0i64 };
+    ScanoutDesc:d = ScanoutDesc{ format: format, layout: layout, width: width, height: height, pitch: is (pitch == 0i64) : width * 4i64 : pitch, offset: 0i64, words: true };
     if (!(raw layout_is_good(layout))) { pass t; }
     if (pitch == 0i64) { d.pitch = width * layout.bytes; }
     if ((d.pitch < 1i64) || (d.pitch > MOST_PITCH)) { pass t; }
@@ -63,7 +63,8 @@ pub struct:RawScanoutTarget = {
     bool:known;
 };
 
-// The memory has to be there, and nobody else may write to it, for as long as the target is used: nothing checks that. It gets the width 0 when the description doesn't fit into it.
+// The memory has to be there, and nobody else may write to it, for as long as the target is used, and it has to begin at a multiple of 4 bytes when `desc` says so: nothing checks that. It gets
+// the width 0 when the description doesn't fit into it.
 pub func:fb_open_raw = RawScanoutTarget(uint8[]:memory, ScanoutDesc:desc) never fails {
     if (!(raw scanout_is_good(desc, memory.len))) { pass RawScanoutTarget{ desc: NO_SCANOUT, first: #wild_ptr<uint8>(0i64), bytes: 0i64, known: false }; }
     pass RawScanoutTarget{ desc: desc, first: memory.ptr =>! wild uint8->, bytes: memory.len, known: false };
@@ -309,7 +310,7 @@ impl:SealedShmSwapPool:FbTarget = {
     func:put = NIL(SealedShmSwapPool->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
         if ((self.current < 0i64) || (self.file.bytes < POOL_SLOTS * self.capacity)) { pass NIL; }
         uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(self.file.address + (self.current * self.capacity)), self.capacity);
-        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: self.stride, offset: 0i64 };
+        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: self.stride, offset: 0i64, words: true };
         discard(raw flush_tile_to_scanout(pixels, stride, width, height, d, x, y, memory));
         pass NIL;
     };

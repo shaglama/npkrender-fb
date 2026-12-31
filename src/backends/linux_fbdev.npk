@@ -66,7 +66,7 @@ pub func:format_with = PixelFormat(BitfieldLayout:l) never fails {
 
 fixed ScanoutDesc:NOTHING = ScanoutDesc{ format: PixelFormat.Bgra8Premul,
     layout: BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 },
-    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64 };
+    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64, words: false };
 
 func:describe<T: KmsIo> = FbdevFault(FbdevTarget<T>->:t) never fails {
     if ((raw t.io.number()) < 0i64) { pass FbdevFault.NoDevice; }
@@ -84,7 +84,7 @@ func:describe<T: KmsIo> = FbdevFault(FbdevTarget<T>->:t) never fails {
     BitfieldLayout:l = BitfieldLayout{ bytes: bits / 8i64, red_at: raw var(t, VAR_RED), red_bits: raw var(t, VAR_RED + 4i64), green_at: raw var(t, VAR_GREEN), green_bits: raw var(t, VAR_GREEN + 4i64),
                                        blue_at: raw var(t, VAR_BLUE), blue_bits: raw var(t, VAR_BLUE + 4i64), alpha_at: raw var(t, VAR_ALPHA), alpha_bits: raw var(t, VAR_ALPHA + 4i64) };
     int64:pitch = raw word(@t.desk, AT_FIX + FIX_PITCH, 4i64);
-    ScanoutDesc:d = ScanoutDesc{ format: raw format_with(l), layout: l, width: raw var(t, VAR_WIDTH), height: raw var(t, VAR_HEIGHT), pitch: pitch, offset: 0i64 };
+    ScanoutDesc:d = ScanoutDesc{ format: raw format_with(l), layout: l, width: raw var(t, VAR_WIDTH), height: raw var(t, VAR_HEIGHT), pitch: pitch, offset: 0i64, words: true };
     int64:x = raw var(t, VAR_X);
     int64:y = raw var(t, VAR_Y);
     int64:bytes = raw word(@t.desk, AT_FIX + FIX_SIZE, 4i64);
@@ -128,8 +128,8 @@ pub func:fb_open_fbdev_on<T: KmsIo> = FbdevTarget<T>(move T:io, move T:console) 
     pass t;
 };
 
-// "/dev/fb0" and the terminal, "/dev/tty0" or that of the program; each path ends with a 0. An empty second one leaves the console alone.
-pub func:fb_open_fbdev = FbdevTarget<SysKms>(uint8[]:path, uint8[]:terminal) never fails { pass (raw fb_open_fbdev_on(raw sys_open(path), raw sys_open(terminal))); };
+// "/dev/fb0" and the terminal, "/dev/tty0" or that of the program. An empty second one leaves the console alone.
+pub func:fb_open_fbdev = FbdevTarget<SysKms>(string:path, string:terminal) never fails { pass (raw fb_open_fbdev_on(raw sys_open(path), raw sys_open(terminal))); };
 
 // Shows what the console had, gives it its text back, and lets go of everything. The target can't be used any more.
 pub func:fb_fbdev_close<T: KmsIo> = NIL(FbdevTarget<T>->:t) never fails {
@@ -197,16 +197,14 @@ impl:<T: KmsIo>:FbdevTarget<T>:FbTarget = {
 
 // For the failsafe of a program that has the console in graphics: it can be called whatever has happened, takes no memory, and doesn't mind when there is no console.
 pub func:fb_emergency_text_mode = NIL() never fails {
-    uint8[9]:own = [47u8, 100u8, 101u8, 118u8, 47u8, 116u8, 116u8, 121u8, 0u8];
-    uint8[10]:first = [47u8, 100u8, 101u8, 118u8, 47u8, 116u8, 116u8, 121u8, 48u8, 0u8];
-    SysKms:t = raw sys_open(own[0i64...9i64]);
+    SysKms:t = raw sys_open("/dev/tty");
     bool:done = false;
     if (t.handle >= 0i64) {
         done = ((raw t.ioctl(KDSETMODE, TEXT_MODE)) != KMS_REFUSED);
         drop t.hang_up();
     }
     if (done) { pass NIL; }
-    t = raw sys_open(first[0i64...10i64]);
+    t = raw sys_open("/dev/tty0");
     if (t.handle >= 0i64) {
         discard(raw t.ioctl(KDSETMODE, TEXT_MODE));
         drop t.hang_up();

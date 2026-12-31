@@ -126,9 +126,9 @@ pub func:proof_bounds = int32() never fails {
     c.spread = raw any_pixel();
     c.dx = raw any_pixel();
     c.dy = raw any_pixel();
-    discard(raw cmd_bounds(c));
+    discard(raw cmd_bounds(@c));
     c.kind = FbPrimKind.BoxShadowLut;
-    discard(raw cmd_bounds(c));
+    discard(raw cmd_bounds(@c));
     discard(raw validate_scanout_geometry(raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel()));
     pass 0i32;
 };

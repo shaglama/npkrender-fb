@@ -131,7 +131,7 @@ func:look_at_cmds = FbError(FbRenderer->:r, FbCmdList->:l) never fails {
     i = 0i64;
     r.counters.missing_pages = 0i64;
     while (i < l.cmds.count) decreases (l.cmds.count - i) {
-        FbPrimCmd:c = l.cmds[i];
+        FbPrimCmd->:c = @l.cmds[i];
         if ((c.paint == FbPaint.Gradient) && ((c.gradient < 0i64) || (c.gradient >= l.gradients.count))) { pass FbError.BadCommands; }
         if (c.round_clip >= l.round_clips.count) { pass FbError.BadCommands; }
         if ((c.count != 0i64) && ((c.from < 0i64) || (c.count < 0i64) || (c.from > l.strips.count) || (c.count > l.strips.count - c.from))) { pass FbError.BadCommands; }
@@ -150,7 +150,7 @@ func:look_at_cmds = FbError(FbRenderer->:r, FbCmdList->:l) never fails {
                     there = ((r.pages.pages[p].format == FbPageFormat.Bgra8Premul) && (c.src_x >= 0i64) && (c.src_y >= 0i64) && (c.src_x <= r.pages.pages[p].width - w)
                              && (c.src_y <= r.pages.pages[p].height - h));
                 }
-                if (!there) { l.cmds[i].no_alpha = false; }
+                if (!there) { c.no_alpha = false; }
             }
         }
         i = i + 1i64;
@@ -185,6 +185,22 @@ func:any_blur = bool(FbRenderer->:r, FbCmdList->:l, RectPx:b) never fails {
     pass false;
 };
 
+func:move_words = NIL(wild uint32->:to, wild uint32->:from, int64:n) never fails {
+    uint32[]:d = #wild_slice<uint32>(to, n);
+    fixed uint32[]:s = #wild_slice<uint32>(from, n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { d[i] = s[i]; i = i + 1i64; }
+    pass NIL;
+};
+
+// Copies a row to another one that has nothing in common with it.
+func:move_row = NIL(uint32[]:all, int64:to, int64:from, int64:n) never fails {
+    if ((n < 1i64) || (to < 0i64) || (from < 0i64) || (to > all.len - n) || (from > all.len - n) || ((to < from + n) && (from < to + n))) { pass NIL; }
+    wild uint32->:first = (all.ptr) =>! wild uint32->;
+    drop move_words(#ptr_add<uint32>(first, to), #ptr_add<uint32>(first, from), n);
+    pass NIL;
+};
+
 // Moves a part of the frame, and leaves what comes into view to be drawn. False when all of it has to be.
 func:scroll = bool(FbRenderer->:r, FbCmdList->:l, FbPrimCmd:c) never fails {
     if ((!r.limits.retain_shadow) || r.blank) { pass false; }
@@ -203,7 +219,12 @@ func:scroll = bool(FbRenderer->:r, FbCmdList->:l, FbPrimCmd:c) never fails {
         int64:y = is (dy > 0i64) : to.y1 - 1i64 - k : to.y0 + k;
         int64:at = (y * r.width) + to.x0;
         int64:from = at - (dy * r.width) - dx;
-        discard(mmov((r.shadow[at...(at + w)].ptr) =>! wild uint32->, (r.shadow[from...(from + w)].ptr) =>! wild uint32->, 4i64 * w));
+        // Within a row both parts may overlap. The runtime's own function goes byte by byte
+        if (dy == 0i64) {
+            drop copy_row(r.band[0i64...w], r.shadow[from...(from + w)]);
+            drop copy_row(r.shadow[at...(at + w)], r.band[0i64...w]);
+        }
+        else { drop move_row(r.shadow[0i64...r.shadow.count], at, from, w); }
         k = k + 1i64;
     }
     drop note_shown(r, b);
@@ -359,28 +380,6 @@ func:blur_backdrops = bool(FbRenderer->:r, FbCmdList->:l) never fails {
     pass true;
 };
 
-// Draws the marked tiles into the frame that is kept.
-func:draw_shadow_frame = bool(FbRenderer->:r, FbCmdList->:l) never fails {
-    int64:y = 0i64;
-    while (y < r.marked.rows) decreases (r.marked.rows - y) {
-        int64:until = raw bin_some(@r.grid, l, @r.marked, y, r.marked.rows, l.cmds.count);
-        if (until < 0i64) { pass false; }
-        while (y < until) decreases (until - y) {
-            int64:x = 0i64;
-            while (x < r.marked.columns) decreases (r.marked.columns - x) {
-                if (raw tile_is_marked(@r.marked, x, y)) {
-                    int64:at = ((y << TILE_SHIFT) * r.width) + (x << TILE_SHIFT);
-                    drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.shadow[at...r.shadow.count], r.width);
-                    r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
-                }
-                x = x + 1i64;
-            }
-            y = y + 1i64;
-        }
-    }
-    pass true;
-};
-
 // --- To the target
 
 // The tiles x0 to x1 of a row, whose pixels are in the frame that is kept or in the band.
@@ -410,19 +409,47 @@ func:put_run<T: FbTarget> = NIL(FbRenderer->:r, T->:t, int64:x0, int64:x1, int64
 
 func:put_rows<T: FbTarget> = NIL(FbRenderer->:r, T->:t, int64:from, int64:to) never fails {
     int64:y = from;
+    int64:start = 0i64;                 // when there is something to copy at all
     while (y < to) decreases (to - y) {
-        int64:x = 0i64;
+        int64:x = raw next_marked(@r.wanted, 0i64, y);
         while (x < r.wanted.columns) decreases (r.wanted.columns - x) {
-            if (raw tile_is_marked(@r.wanted, x, y)) {
-                int64:x0 = x;
-                while ((x < r.wanted.columns) && (raw tile_is_marked(@r.wanted, x, y))) decreases (r.wanted.columns - x) { x = x + 1i64; }
-                drop put_run(r, t, x0, x, y);
-            }
-            else { x = x + 1i64; }
+            if (start == 0i64) { start = raw now_ns(); }
+            int64:x0 = x;
+            while ((x < r.wanted.columns) && (raw tile_is_marked(@r.wanted, x, y))) decreases (r.wanted.columns - x) { x = x + 1i64; }
+            drop put_run(r, t, x0, x, y);
+            x = raw next_marked(@r.wanted, x, y);
         }
         y = y + 1i64;
     }
+    if (start != 0i64) { r.counters.put_ns = r.counters.put_ns + (raw now_ns()) - start; }
     pass NIL;
+};
+
+// Draws the marked tiles into the frame that is kept. When the target has a buffer (`put`), each row of tiles goes there at once, while it is still in the caches of the processor.
+func:draw_shadow_frame<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l, bool:put) never fails {
+    int64:y = 0i64;
+    while (y < r.marked.rows) decreases (r.marked.rows - y) {
+        // Rows without a mark are only copied
+        int64:first = y;
+        while ((first < r.marked.rows) && ((raw next_marked(@r.marked, 0i64, first)) == r.marked.columns)) decreases (r.marked.rows - first) { first = first + 1i64; }
+        if (put && (first > y)) { drop put_rows(r, t, y, first); }
+        y = first;
+        if (y == r.marked.rows) { break; }
+        int64:until = raw bin_some(@r.grid, l, @r.marked, y, r.marked.rows, l.cmds.count);
+        if (until < 0i64) { pass false; }
+        while (y < until) decreases (until - y) {
+            int64:x = raw next_marked(@r.marked, 0i64, y);
+            while (x < r.marked.columns) decreases (r.marked.columns - x) {
+                int64:at = ((y << TILE_SHIFT) * r.width) + (x << TILE_SHIFT);
+                drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.shadow[at...r.shadow.count], r.width);
+                r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
+                x = raw next_marked(@r.marked, x + 1i64, y);
+            }
+            if (put) { drop put_rows(r, t, y, y + 1i64); }
+            y = y + 1i64;
+        }
+    }
+    pass true;
 };
 
 // Draws the wanted tiles a row at a time, straight to the target.
@@ -432,13 +459,11 @@ func:draw_to_target<T: FbTarget> = bool(FbRenderer->:r, T->:t, FbCmdList->:l) ne
         int64:until = raw bin_some(@r.grid, l, @r.wanted, y, r.wanted.rows, l.cmds.count);
         if (until < 0i64) { pass false; }
         while (y < until) decreases (until - y) {
-            int64:x = 0i64;
+            int64:x = raw next_marked(@r.wanted, 0i64, y);
             while (x < r.wanted.columns) decreases (r.wanted.columns - x) {
-                if (raw tile_is_marked(@r.wanted, x, y)) {
-                    drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
-                    r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
-                }
-                x = x + 1i64;
+                drop draw_tile(@r.painter, @r.pages, l, @r.grid, x, y, r.band[(x << TILE_SHIFT)...r.band.count], r.width);
+                r.counters.dirty_tiles_rendered = r.counters.dirty_tiles_rendered + 1i64;
+                x = raw next_marked(@r.wanted, x + 1i64, y);
             }
             drop put_rows(r, t, y, y + 1i64);
             y = y + 1i64;
@@ -469,39 +494,35 @@ pub func:fb_render_frame<T: FbTarget> = FbFrame(FbRenderer->:r, T->:t, FbCmdList
     while (i < damage.count) decreases (damage.count - i) { drop note(r, damage.rects[i]); i = i + 1i64; }
     if (r.blank) { drop note(r, ALL_PIXELS); }
     bool:kept = r.limits.retain_shadow;
+    r.counters.put_ns = 0i64;
+    FbLease:lease = raw t.lease();
     if (kept) {
+        // The frame is drawn whether there is a buffer for it or not
         if (!(raw blur_backdrops(r, l))) { r.blank = true; pass too_much; }
         drop clear_tiles(@r.marked);
         drop mark_region(@r.marked, @r.stale);
-        if (!(raw draw_shadow_frame(r, l))) { r.blank = true; pass too_much; }
-        drop clear_damage(@r.stale);
-        r.blank = false;
+        if (lease.ok) { drop union_damage_by_buffer_age(@r.ring, lease.age, @r.wanted); }
+        if (!(raw draw_shadow_frame(r, t, l, lease.ok))) { r.blank = true; pass too_much; }
     }
-    int64:middle = raw now_ns();
-    r.counters.raster_ns = middle - start;
-    FbLease:lease = raw t.lease();
-    if (!lease.ok) { r.counters.present_ns = (raw now_ns()) - middle; pass FbFrame{ err: FbError.None, outcome: lease.outcome }; }
-    if (kept) {
-        drop union_damage_by_buffer_age(@r.ring, lease.age, @r.wanted);
-        drop put_rows(r, t, 0i64, r.wanted.rows);
-    }
-    else {
-        // Drawing and copying are one here
+    else if (lease.ok) {
         if (!(raw blur_backdrops(r, l))) { r.blank = true; pass too_much; }
         drop union_damage_by_buffer_age(@r.ring, lease.age, @r.wanted);
         if (!(raw draw_to_target(r, t, l))) { r.blank = true; pass too_much; }
+    }
+    if (kept || lease.ok) {
         drop clear_damage(@r.stale);
         r.blank = false;
-        middle = raw now_ns();
-        r.counters.raster_ns = middle - start;
     }
+    int64:drawn = raw now_ns();
+    r.counters.raster_ns = drawn - start - r.counters.put_ns;
     r.counters.tiles_culled_opaque = r.grid.culled;
     r.counters.scanout_bytes_streamed = r.counters.tiles_copied * TILE * TILE * size.pixel_bytes;
+    if (!lease.ok) { r.counters.present_ns = 0i64; pass FbFrame{ err: FbError.None, outcome: lease.outcome }; }
     FrameOutcome:o = raw t.show(@r.changed);
     if (o == FrameOutcome.Presented) {
         drop ring_shown(@r.ring);
         drop clear_damage(@r.changed);
     }
-    r.counters.present_ns = (raw now_ns()) - middle;
+    r.counters.present_ns = r.counters.put_ns + (raw now_ns()) - drawn;
     pass FbFrame{ err: FbError.None, outcome: o };
 };

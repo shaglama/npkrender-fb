@@ -1,0 +1,303 @@
+mod:wp24_bench;
+
+// What frames of an editor cost: a list of files, tabs, a page of code with its line numbers, a picture of the whole file, a bar at the bottom. Somebody types and the caret blinks; the page
+// goes up by three lines, with and without saying so; and everything is drawn again. The answer is the time of every frame in nanoseconds, next to that of copying a frame.
+use "../src/api/atlas_shelf_fb.npk".*;
+use "../src/api/fb_renderer.npk".*;
+use "../src/backends/headless_mem.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/damage/dirty_region.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+fixed int64:CELL_W = 10i64;
+fixed int64:LINE_H = 20i64;
+fixed int64:GLYPHS = 94i64;
+fixed int64:SIDE = 240i64;              // the list of files
+fixed int64:TABS = 36i64;
+fixed int64:BAR = 24i64;
+fixed int64:NUMBERS = 60i64;
+fixed int64:MAP = 100i64;
+fixed int64:WARM_UP = 20i64;
+
+// What this process has used of a processor, in nanoseconds: other programs run, too.
+func:used_ns = int64() never fails {
+    int64[2]:t = [];
+    Result<int64>:r = sys(228i64, 2i64, t[0i64...2i64].ptr);
+    if (r.is_error) { pass 0i64; }
+    pass (t[0i64] * 1000000000i64) + t[1i64];
+};
+
+struct:Editor = { FbCmdList:l; int64:width; int64:height; int64:page; int64:seed; };
+
+func:next = int64(int64:v) pure never fails { pass ((v * 1103515245i64) + 12345i64) & 2147483647i64; };
+
+// A page of letters that nobody can read, but which have as many pixels and as many edges as real ones.
+func:make_letters = NIL(FbRenderer->:r, Editor->:e) never fails {
+    int64:w = CELL_W * GLYPHS;
+    FbPageResult:p = raw fb_page_create(@r.pages, FbPageFormat.R8Unorm, w, LINE_H);
+    e.page = p.page.id;
+    buffer:b = buffer_new(w * LINE_H);
+    int64:v = 7i64;
+    int64:g = 0i64;
+    while (g < GLYPHS) decreases (GLYPHS - g) {
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            // A stroke down or across, with soft edges
+            v = raw next(v);
+            bool:down = (((v >> 16i64) & 1i64) == 0i64);
+            int64:at = 1i64 + ((v >> 17i64) % (is (down) : 6i64 : 9i64));
+            int64:edge = 40i64 + ((v >> 8i64) & 127i64);
+            int64:i = 0i64;
+            while (i < (is (down) : 10i64 : 7i64)) decreases (10i64 - i) {
+                int64:x = (g * CELL_W) + (is (down) : at : 1i64 + i);
+                int64:y = is (down) : 5i64 + i : 5i64 + at;
+                b[(y * w) + x] = 255u8;
+                int64:beside = is (down) : (y * w) + x + 1i64 : ((y + 1i64) * w) + x;
+                if (b[beside] == 0u8) { b[beside] = edge =>! uint8; }
+                i = i + 1i64;
+            }
+            k = k + 1i64;
+        }
+        g = g + 1i64;
+    }
+    discard(raw fb_page_write_rect(@r.pages, p.page, 0i64, 0i64, w, LINE_H, b[0i64...b.len], w));
+    pass NIL;
+};
+
+func:rect = NIL(Editor->:e, int64:x, int64:y, int64:w, int64:h, uint32:color) never fails {
+    FbPrimCmd:c = NO_CMD;
+    c.color = color;
+    c.box = RectQ6{ x0: x << 6i64, y0: y << 6i64, x1: (x + w) << 6i64, y1: (y + h) << 6i64 };
+    drop list_push(@e.l.cmds, c);
+    pass NIL;
+};
+
+func:round_rect = NIL(Editor->:e, int64:x, int64:y, int64:w, int64:h, int64:r, uint32:color) never fails {
+    FbPrimCmd:c = NO_CMD;
+    c.kind = FbPrimKind.RRectSdf;
+    c.color = color;
+    c.box = RectQ6{ x0: x << 6i64, y0: y << 6i64, x1: (x + w) << 6i64, y1: (y + h) << 6i64 };
+    c.radii = CornersQ6{ top_left: r << 6i64, top_right: r << 6i64, bottom_right: r << 6i64, bottom_left: r << 6i64 };
+    drop list_push(@e.l.cmds, c);
+    pass NIL;
+};
+
+// Words of a line, as a program would have them. The line n is always the same.
+func:words = NIL(Editor->:e, int64:n, int64:x, int64:y, int64:most, bool:colours, RectPx:clip) never fails {
+    uint32[5]:inks = [4291351772u32, 4286558974u32, 4293237344u32, 4287615119u32, 4285494405u32];
+    int64:v = raw next((n * 7919i64) + 13i64);
+    int64:column = 0i64;
+    if (colours) { column = 4i64 * ((v >> 12i64) & 3i64); }
+    int64:until = column + 12i64 + ((v >> 16i64) % (raw one_at_least(most - 12i64)));
+    if (until > most) { until = most; }
+    uint32:ink = inks[0i64];
+    FbPrimCmd:c = NO_CMD;
+    c.kind = FbPrimKind.GlyphMaskBlit;
+    c.page = e.page;
+    c.clip = clip;
+    while (column < until) decreases (until - column) {
+        v = raw next(v);
+        if (((v >> 16i64) & 7i64) == 0i64) { if (colours) { ink = inks[(v >> 20i64) % 5i64]; } }
+        else {
+            int64:left = x + (column * CELL_W);
+            c.color = ink;
+            c.src_x = ((v >> 16i64) % GLYPHS) * CELL_W;
+            c.box = RectQ6{ x0: left << 6i64, y0: y << 6i64, x1: (left + CELL_W) << 6i64, y1: (y + LINE_H) << 6i64 };
+            drop list_push(@e.l.cmds, c);
+        }
+        column = column + 1i64;
+    }
+    pass NIL;
+};
+
+func:one_at_least = int64(int64:v) pure never fails { pass (is (v < 1i64) : 1i64 : v); };
+
+// The whole window with the page at the line `first`. In the line `at` of it so many letters have been typed, and behind them is the caret, if it is on.
+func:make = NIL(Editor->:e, int64:first, int64:at, int64:typed, bool:caret) never fails {
+    int64:w = e.width;
+    int64:h = e.height;
+    int64:left = SIDE + NUMBERS;
+    int64:bottom = h - BAR;
+    drop rect(e, 0i64, 0i64, w, h, 4280164395u32);
+    drop rect(e, 0i64, TABS, SIDE, bottom - TABS, 4280494131u32);
+    drop rect(e, 0i64, bottom, w, BAR, 4281298155u32);
+    drop round_rect(e, SIDE, 4i64, 180i64, TABS + 6i64, 7i64, 4280164395u32);
+    drop rect(e, SIDE, TABS, w - SIDE, bottom - TABS, 4280164395u32);
+    RectPx:side = RectPx{ x0: 0i64, y0: TABS, x1: SIDE, y1: bottom };
+    RectPx:code = RectPx{ x0: SIDE, y0: TABS, x1: w - MAP, y1: bottom };
+    int64:i = 0i64;
+    while (TABS + (LINE_H * i) < bottom) decreases (h - i) { drop words(e, 5000i64 + i, 24i64, TABS + 6i64 + (LINE_H * i), 20i64, false, side); i = i + 1i64; }
+    drop words(e, 9001i64, SIDE + 14i64, 10i64, 14i64, false, ALL_PIXELS);
+    drop words(e, 9002i64, 12i64, bottom + 2i64, 60i64, false, ALL_PIXELS);
+    // The line with the caret
+    int64:line = TABS + (LINE_H * at);
+    drop rect(e, SIDE, line, w - MAP - SIDE, LINE_H, 4280823098u32);
+    i = 0i64;
+    int64:most = (w - MAP - left) / CELL_W;
+    while (TABS + (LINE_H * i) < bottom) decreases (h - i) {
+        int64:y = TABS + (LINE_H * i);
+        drop words(e, 20000i64 + first + i, SIDE + 10i64, y, 3i64, false, code);
+        if (i == at) { drop words(e, 30000i64, left, y, typed, true, code); } else { drop words(e, first + i, left, y, is (most > 100i64) : 100i64 : most, true, code); }
+        i = i + 1i64;
+    }
+    if (caret) { drop rect(e, left + (CELL_W * typed), line + 2i64, 2i64, LINE_H - 4i64, 4294967295u32); }
+    // The whole file, very small
+    drop rect(e, w - MAP, TABS, MAP, bottom - TABS, 4279835686u32);
+    i = 0i64;
+    while (TABS + (3i64 * i) + 2i64 < bottom) decreases (h - i) {
+        int64:v = raw next(i * 7919i64);
+        drop rect(e, w - MAP + 8i64 + ((v >> 10i64) & 15i64), TABS + (3i64 * i), 10i64 + ((v >> 16i64) % 60i64), 2i64, 4283191136u32);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:line_box = RectPx(Editor->:e, int64:at) never fails { pass RectPx{ x0: SIDE, y0: TABS + (LINE_H * at), x1: e.width - MAP, y1: TABS + (LINE_H * (at + 1i64)) }; };
+
+func:copy_frame = NIL(uint32[]:d, fixed uint32[]:s) never fails {
+    if (d.len != s.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) { d[i] = s[i]; i = i + 1i64; }
+    pass NIL;
+};
+
+// `how`: 0 typing, 1 scrolling, 2 the same without a word about it, 3 everything, 4 a copy of a frame, 5 the same by the runtime's own function.
+func:measure = NIL(int64:how, int64:width, int64:height, int64:frames, bool:kept, Out->:o) never fails {
+    FbLimits:limits = DEFAULT_FB_LIMITS;
+    limits.retain_shadow = kept;
+    FbRenderer:r = raw fb_renderer(limits);
+    HeadlessTarget:t = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, limits);
+    Editor:e = Editor{ l: raw cmd_list(), width: width, height: height, page: 0i64, seed: 1i64 };
+    drop make_letters(@r, @e);
+    DirtyRegion:d = raw dirty_region(width, height);
+    List<uint32>:a = raw list_init::<uint32>(is (how >= 4i64) : width * height : 1i64);
+    List<uint32>:b = raw list_init::<uint32>(is (how >= 4i64) : width * height : 1i64);
+    if (how >= 4i64) { while (a.count < width * height) decreases ((width * height) - a.count) { drop list_push(@a, 1u32); drop list_push(@b, 2u32); } }
+    int64:i = 0i64;
+    int64:tiles = 0i64;
+    while (i < frames + WARM_UP) decreases (frames + WARM_UP - i) {
+        drop clear_cmds(@e.l);
+        drop clear_damage(@d);
+        int64:first = 0i64;
+        int64:typed = 20i64;
+        bool:caret = true;
+        if (how == 0i64) {
+            typed = 10i64 + (i % 50i64);
+            caret = ((i & 1i64) == 0i64);
+            // The caret where it was, the new letter, and the caret where it is
+            RectPx:line = raw line_box(@e, 20i64);
+            line.x0 = SIDE + NUMBERS + (CELL_W * (typed - 2i64));
+            line.x1 = line.x0 + (4i64 * CELL_W);
+            drop add_damage(@d, line);
+            if ((i % 50i64) == 0i64) { drop add_damage(@d, raw line_box(@e, 20i64)); }
+        }
+        if ((how == 1i64) || (how == 2i64)) {
+            first = 3i64 * i;
+            RectPx:pane = RectPx{ x0: SIDE, y0: TABS, x1: width - MAP, y1: height - BAR };
+            if (how == 1i64) {
+                FbPrimCmd:c = NO_CMD;
+                c.kind = FbPrimKind.ScrollRect;
+                c.clip = pane;
+                c.dy = -3i64 * LINE_H;
+                drop list_push(@e.l.cmds, c);
+                // The line with the caret stays where it is
+                drop add_damage(@d, raw line_box(@e, 20i64));
+                drop add_damage(@d, raw line_box(@e, 17i64));
+            }
+            else { drop add_damage(@d, pane); }
+        }
+        if (how == 3i64) { drop damage_everything(@d); }
+        if (how < 4i64) { drop make(@e, first, 20i64, typed, caret); }
+        int64:start = raw used_ns();
+        if (how < 4i64) { FbFrame:f = raw fb_render_frame(@r, @t, @e.l, @d); if (f.err != FbError.None) { drop put64(o, -1i64); } }
+        if (how == 4i64) { drop copy_frame(a[0i64...a.count], b[0i64...b.count]); }
+        if (how == 5i64) { discard(mcpy((a[0i64...a.count].ptr) =>! wild uint32->, (b[0i64...b.count].ptr) =>! wild uint32->, 4i64 * a.count)); }
+        int64:time = (raw used_ns()) - start;
+        if (i >= WARM_UP) {
+            drop put64(o, time);
+            tiles = tiles + r.counters.dirty_tiles_rendered;
+        }
+        i = i + 1i64;
+    }
+    drop put64(o, tiles / frames);
+    drop put64(o, e.l.cmds.count);
+    pass NIL;
+};
+
+// Whether a frame of the scrolled page is the same as one that is drawn from nothing.
+func:same = bool(int64:width, int64:height) never fails {
+    FbRenderer:r = raw fb_renderer(DEFAULT_FB_LIMITS);
+    FbRenderer:q = raw fb_renderer(DEFAULT_FB_LIMITS);
+    HeadlessTarget:t = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, DEFAULT_FB_LIMITS);
+    HeadlessTarget:u = raw fb_create_headless(width, height, PixelFormat.Xrgb8888, 0i64, DEFAULT_FB_LIMITS);
+    Editor:e = Editor{ l: raw cmd_list(), width: width, height: height, page: 0i64, seed: 1i64 };
+    drop make_letters(@r, @e);
+    drop make_letters(@q, @e);
+    DirtyRegion:d = raw dirty_region(width, height);
+    drop make(@e, 0i64, 20i64, 20i64, true);
+    discard(raw fb_render_frame(@r, @t, @e.l, @d));
+    drop clear_cmds(@e.l);
+    FbPrimCmd:c = NO_CMD;
+    c.kind = FbPrimKind.ScrollRect;
+    c.clip = RectPx{ x0: SIDE, y0: TABS, x1: width - MAP, y1: height - BAR };
+    c.dy = -3i64 * LINE_H;
+    drop list_push(@e.l.cmds, c);
+    drop add_damage(@d, raw line_box(@e, 20i64));
+    drop add_damage(@d, raw line_box(@e, 17i64));
+    drop make(@e, 3i64, 20i64, 20i64, true);
+    discard(raw fb_render_frame(@r, @t, @e.l, @d));
+    discard(raw fb_render_frame(@q, @u, @e.l, @d));
+    int64:i = 0i64;
+    while (i < t.memory.count) decreases (t.memory.count - i) {
+        if (t.memory[i] != u.memory[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// The case: what, width, height, how many frames, and whether the last one is kept. 6 asks whether a scrolled page is right.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        if (c.n[0i64] == 6i64) { drop answer(is (raw same(c.n[1i64], c.n[2i64])) : 1i64 : 0i64, 0i64, 0i64, 0i64, o.bytes[0i64...0i64]); }
+        else {
+            drop measure(c.n[0i64], c.n[1i64], c.n[2i64], c.n[3i64], c.n[4i64] != 0i64, @o);
+            drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

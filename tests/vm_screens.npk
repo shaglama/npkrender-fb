@@ -159,14 +159,11 @@ func:main = int32(cstring[]:argv) {
         if ((how & 2i64) != 0i64) { p.buffers = 3i64; }
         if ((how & 4i64) != 0i64) { p.format = PixelFormat.Rgb565; }
         if ((how & 8i64) != 0i64) { p.legacy = true; }
-        Ended:card = raw path_of("/dev/dri/card0");
-        DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms(card.b[0i64...15i64], p);
+        DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms("/dev/dri/card0", p);
         drop play(@t, true, b[0i64...c.to], c.from, @o);
         drop fb_drm_close(@t);
     } else {
-        Ended:device = raw path_of("/dev/fb0");
-        Ended:tty = raw path_of("/dev/tty0");
-        FbdevTarget<SysKms>:t = raw fb_open_fbdev(device.b[0i64...9i64], tty.b[0i64...10i64]);
+        FbdevTarget<SysKms>:t = raw fb_open_fbdev("/dev/fb0", "/dev/tty0");
         drop play(@t, true, b[0i64...c.to], c.from, @o);
         drop fb_fbdev_close(@t);
     }

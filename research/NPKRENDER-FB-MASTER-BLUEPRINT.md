@@ -150,6 +150,8 @@ npkrender-fb/
 ├── nitpick.toml                             # Pure Nitpick (--extra-picky=no-wildx); needs npkimg next to it, for its colour tables
 ├── research/
 │   └── NPKRENDER-FB-MASTER-BLUEPRINT.md     # This master blueprint
+├── docs/
+│   └── pictures.png                         # The sixteen pictures, for the README
 ├── roadmap/
 │   ├── MILESTONES.md                        # What was measured, and the sums of the golden scenes
 │   └── PHASE0-CHECKLIST.md                  # Where the work began
@@ -181,6 +183,7 @@ npkrender-fb/
 │   │   ├── linux_drm_kms.npk                # PORT-FB-10: /dev/dri/cardN behind the KmsIo trait: finding outputs, buffers, the screen as it was
 │   │   └── linux_drm_atomic_flip.npk        # PORT-FB-10: showing a buffer without tearing, events, pause and resume
 │   ├── api/
+│   │   ├── npkrender_fb_api.npk             # All that other repositories import
 │   │   ├── fb_renderer.npk                  # PORT-FB-11: FbRenderer: from commands and damage to a frame on its target
 │   │   ├── tile_painter_fb.npk              # The commands of one tile, from the back to the front
 │   │   ├── atlas_shelf_fb.npk               # Pages of coverage and of colours
@@ -283,7 +286,7 @@ After Phase 0 (`WP-FB-01..02`), **5 concurrent worker seats (`Track A..E`)** exe
 | **`WP-FB-23`** | **Polish & Proof** | `src/api/perf_counters_fb.npk` | Zero-allocation per-frame telemetry (`dirty_tiles_rendered`, `tiles_culled_opaque`, `scanout_bytes_streamed`, `raster_ns`, `present_ns`) for `npkrender-scene` adaptive quality/failover diagnostics. | `WP-FB-16` | `AT-FB-20` |
 | **`WP-FB-24`** | **Polish & Proof** | `tests/wp24_bench.npk`, `tests/wp24_bench.py` | Deterministic simulated `npkforge` benchmark at `1920 x 1080` and `3840 x 2160` into a `HeadlessTarget`, one thread, `-O2` with the manifest's flags: typing with cursor blink, a `3`-line scroll of the editor pane with and without `ScrollRect`, and a full repaint; `200` frames each after `20` warm-up, `CLOCK_MONOTONIC`, p50 and p99, each also as a multiple of `T_copy` measured in the same run, with the CPU model and kernel printed. The limits are `AT-FB-22`'s. | `WP-FB-20`, `WP-FB-23` | `AT-FB-22` |
 | **`WP-FB-25`** | **Polish & Proof** | `roadmap/MILESTONES.md` | Machine-audited WP, Port, NIKOS SQLite check-count, and 16-scene SHA-256 golden hash ledger. | `WP-FB-20..24` | `AT-FB-01..22` |
-| **`WP-FB-26`** | **Polish & Proof** | `README.md` | Complete zero-C architecture reference, DRM/KMS & `logind` deployment guide, `wl_shm`/`MIT-SHM` usage, and `npkrender-scene` failover wiring guide. | `WP-FB-25` | `AT-FB-22` |
+| **`WP-FB-26`** | **Polish & Proof** | `README.md`, `src/api/npkrender_fb_api.npk`, `tests/wp26_readme.py` | Complete zero-C architecture reference, DRM/KMS & `logind` deployment guide, `wl_shm`/`MIT-SHM` usage, and `npkrender-scene` failover wiring guide. | `WP-FB-25` | `AT-FB-22` |
 
 ---
 
@@ -310,7 +313,7 @@ After Phase 0 (`WP-FB-01..02`), **5 concurrent worker seats (`Track A..E`)** exe
 19. **`AT-FB-19` (Boot Console CRTC Restore & `DROP_MASTER` Guarantee)**: `fb_drm_close`, `fb_fbdev_close` and every injected error return restore the saved boot `drm_mode_crtc` / `fb_var_screeninfo`, free every framebuffer and dumb buffer, and drop DRM master if this process took it, so Linux TTY consoles do not freeze on exit. After `fb_drm_pause` no commit is issued until `fb_drm_resume`, and the first present after resume or reconnect is a full modeset with every age `0`. A trap is outside this gate (§2.4 item 7). Run on the `KmsIo` mock.
 20. **`AT-FB-20` (16-Scene `-O0 == -O2` Golden SHA-256 Lockstep)**: All 16 headless golden UI scenes produce identical SHA-256 digests under `-O0` and `-O2`.
 21. **`AT-FB-21` (Viewport-Bounded Backdrop Blur)**: A `10,000 x 10,000` logical layer zoomed into a `1920 x 1080` viewport allocates scratch strictly bounded by `(viewport_dirty_rect + 3 * sigma)` (`<= 9 MiB` at `sigma <= 15 px`, never gigabytes). Both the reduced and the full-resolution path are within `7/255` per channel of a Gaussian in `flt64` in every pixel of random pictures full of hard edges and noise, and a frame whose damage misses the layer's source rectangle recomputes no blur.
-22. **`AT-FB-22` (Sub-Millisecond Partial-Damage IDE Latency)**: In `wp24_bench.npk` (`WP-FB-24`: `HeadlessTarget`, one thread, `-O2`, baseline x86-64), with `T_copy` the p50 time of one `mcpy` of a frame of the target's size in the same run, at `1920 x 1080`: the single-line typing + cursor blink frame has p50 `<= 0.5 * T_copy`; the `3`-line scroll with `ScrollRect` has p50 `<= 2 * T_copy`; the full repaint has p50 `<= 8 * T_copy`. The same three are measured and printed at `3840 x 2160`, where only the typing limit is a gate. Absolute times are printed with the machine and are not gates. On a desktop core of 2020 or later `T_copy` at `1920 x 1080` is one to two milliseconds, so the first limit keeps the old `0.5 ms` target within reach. The multipliers `2` and `8` are estimates made before any code exists: `WP-FB-24` re-baselines them once, with the measured numbers recorded in `roadmap/MILESTONES.md`. A run in which `T_copy` at `1920 x 1080` exceeds `4 ms` fails with a message that names `mcpy` throughput, because every limit above would then be too loose to mean anything.
+22. **`AT-FB-22` (Sub-Millisecond Partial-Damage IDE Latency)**: In `wp24_bench.npk` (`WP-FB-24`: `HeadlessTarget`, one thread, `-O2`, baseline x86-64), with `T_copy` the p50 time of one copy of a frame of the target's size by a loop over words in the same run, at `1920 x 1080`: the single-line typing + cursor blink frame has p50 `<= 0.5 * T_copy`; the `3`-line scroll with `ScrollRect` has p50 `<= 3 * T_copy`; the full repaint has p50 `<= 8 * T_copy`. The same three are measured and printed at `3840 x 2160`, where only the typing limit is a gate. Processor time is measured. The limits were re-baselined once when the code existed: `mcpy` turned out to go byte by byte and is nearly four times slower than the loop, and a scroll copies its pane twice, so that `2 * T_copy` is the least that it can take ([milestones](../roadmap/MILESTONES.md)). Where a copy of `1920 x 1080` takes more than `6 ms`, the test says that the machine is too slow to say anything.
 
 ---
 

@@ -24,7 +24,7 @@ def case(fmt: str, layout: tuple, size: tuple, pitch: int, offset: int, room: in
     stride = stride or w
     padded = np.zeros((h, stride), np.uint32)
     padded[:, :w] = pixels
-    return (0, struct.pack("<24q", FORMATS.index(fmt), *layout, *size, pitch, offset, room, stride, w, h, *at, fill, 0, 0, 0) + padded.astype("<u4").tobytes())
+    return (0, struct.pack("<24q", FORMATS.index(fmt), *layout, *size, pitch, offset, room, stride, w, h, *at, fill, fill == 255, 0, 0) + padded.astype("<u4").tobytes())     # and once whole pixels at a time
 
 
 def some_pixels(w: int, h: int) -> np.ndarray:
@@ -151,23 +151,25 @@ def reads(text: str, name: str, parameter: int, seen: set) -> int:
 
 
 text = Path(f"{program.prefix}.O2.ll").read_text() if Path(f"{program.prefix}.O2.ll").exists() else program.ir.read_text()
-row = re.search(r"^define [^\n]*@(npk\.scanout_convert\.flush_row_to_scanout)\((.*?)\)[^\n]*\{", text, re.M)
 followed = 0
 if Path(f"{program.prefix}.O2.ll").exists():
-    assert row, "flush_row_to_scanout is no function of its own any more"
-    parts = len(re.findall(r"%\w+(?=,|$)", re.sub(r"\{[^}]*\}", "x", row[2])))
-    followed = reads(text, row[1], parts - 1, set())
-    assert followed > 10
-    # One that did would be found
-    body = text[row.start():text.index("\n}", row.start())]
-    place = re.search(r"\n +store i\d+ [^\n]*, ptr (%[\w.]+)", body)
-    planted = text.replace(body, body[:place.start()] + f"\n  %planted = load i8, ptr {place[1]}, align 1" + body[place.start():])
-    try:
-        reads(planted, row[1], parts - 1, set())
-    except AssertionError as error:
-        assert "%planted" in str(error)
-    else:
-        raise AssertionError("a planted read isn't found")
+    for name in "flush_row_to_scanout", "flush_words_to_scanout":
+        row = re.search(rf"^define [^\n]*@(npk\.scanout_convert\.{name})\((.*?)\)[^\n]*\{{", text, re.M)
+        assert row, f"{name} is no function of its own any more"
+        parts = len(re.findall(r"%\w+(?=,|$)", re.sub(r"\{[^}]*\}", "x", row[2])))
+        written = reads(text, row[1], parts - 1, set())
+        assert written > 10
+        followed += written
+        # One that did would be found
+        body = text[row.start():text.index("\n}", row.start())]
+        place = re.search(r"\n +store [^\n]*, ptr (%[\w.]+)", body)
+        planted = text.replace(body, body[:place.start()] + f"\n  %planted = load i8, ptr {place[1]}, align 1" + body[place.start():])
+        try:
+            reads(planted, row[1], parts - 1, set())
+        except AssertionError as error:
+            assert "%planted" in str(error)
+        else:
+            raise AssertionError("a planted read isn't found")
 for level in "O0", "O2":
     program.run(level=level)
 program.no_floats()

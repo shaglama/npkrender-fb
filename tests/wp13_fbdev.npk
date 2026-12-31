@@ -126,9 +126,8 @@ func:run = NIL(string:path) never fails {
     while (at < b.len) decreases (b.len - at) {
         Case:c = raw case_at(b, at);
         if (c.n[5i64] == 1i64) {
-            uint8[10]:nothing = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
-            FbdevTarget<SysKms>:t = raw fb_open_fbdev(nothing[0i64...10i64], nothing[0i64...10i64]);
-            FbdevTarget<SysKms>:u = raw fb_open_fbdev(nothing[0i64...9i64], nothing[0i64...0i64]);
+            FbdevTarget<SysKms>:t = raw fb_open_fbdev("/dev/null", "/dev/null");
+            FbdevTarget<SysKms>:u = raw fb_open_fbdev("/dev/nothing", "");
             drop answer(raw number_of_fault(t.fault), raw number_of_fault(u.fault), t.io.handle, u.io.handle, b[0i64...0i64]);
         } else {
             FbMock:m = FbMock{ terminal: false, mode: 0i64, about: raw list_init::<uint8>(240i64), lacks: c.n[0i64], address: 0i64, bytes: 0i64, row: 0i64, pans: 0i64, waits: 0i64, puts: 0i64, odd: 0i64,

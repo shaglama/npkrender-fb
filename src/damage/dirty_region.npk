@@ -175,6 +175,52 @@ pub func:tile_is_marked = bool(TileBits->:t, int64:column, int64:row) never fail
     pass (((t.words[(row * t.stride) + (column >> 6i64)] >> ((column & 63i64) =>! uint64)) & 1u64) != 0u64);
 };
 
+// The marked tiles of these rows are within it, in tiles.
+pub func:marked_box = RectPx(TileBits->:t, int64:from, int64:to) never fails {
+    int64:y0 = -1i64;
+    int64:y1 = 0i64;
+    int64:x0 = t.columns;
+    int64:x1 = 0i64;
+    int64:y = is (from < 0i64) : 0i64 : from;
+    int64:last = is (to > t.rows) : t.rows : to;
+    while (y < last) decreases (last - y) {
+        int64:k = 0i64;
+        while (k < t.stride) decreases (t.stride - k) {
+            uint64:w = t.words[(y * t.stride) + k];
+            if (w != 0u64) {
+                if (y0 < 0i64) { y0 = y; }
+                y1 = y + 1i64;
+                // Its lowest and its highest bit, but only when they matter
+                int64:low = 64i64 * k;
+                int64:high = low + 64i64;
+                while ((low < x0) && (((w >> ((low & 63i64) =>! uint64)) & 1u64) == 0u64)) decreases (x0 - low) { low = low + 1i64; }
+                if (low < x0) { x0 = low; }
+                while ((high > x1) && (((w >> (((high - 1i64) & 63i64) =>! uint64)) & 1u64) == 0u64)) decreases (high - x1) { high = high - 1i64; }
+                if (high > x1) { x1 = high; }
+            }
+            k = k + 1i64;
+        }
+        y = y + 1i64;
+    }
+    if (y0 < 0i64) { pass NO_PIXELS; }
+    pass RectPx{ x0: x0, y0: y0, x1: x1, y1: y1 };
+};
+
+// The first marked tile of a row from this column on, or the number of columns.
+pub func:next_marked = int64(TileBits->:t, int64:column, int64:row) never fails {
+    if ((row < 0i64) || (row >= t.rows) || (column < 0i64)) { pass t.columns; }
+    int64:x = column;
+    while (x < t.columns) decreases (t.columns - x) {
+        uint64:w = t.words[(row * t.stride) + (x >> 6i64)] >> ((x & 63i64) =>! uint64);
+        if (w == 0u64) { x = (x | 63i64) + 1i64; }
+        else {
+            while ((w & 1u64) == 0u64) decreases (t.columns - x) { w = w >> 1u64; x = x + 1i64; }
+            pass x;
+        }
+    }
+    pass t.columns;
+};
+
 pub func:marked_tiles = int64(TileBits->:t) never fails {
     int64:n = 0i64;
     int64:i = 0i64;

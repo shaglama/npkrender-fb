@@ -96,7 +96,7 @@ func:run = NIL(string:path) never fails {
                 l = BitfieldLayout{ bytes: v[0i64], red_at: v[1i64], red_bits: v[2i64], green_at: v[3i64], green_bits: v[4i64], blue_at: v[5i64], blue_bits: v[6i64], alpha_at: v[7i64],
                                     alpha_bits: v[8i64] };
             }
-            RawScanoutTarget:t = raw fb_open_raw(memory[0i64...memory.len], ScanoutDesc{ format: f, layout: l, width: v[9i64], height: v[10i64], pitch: v[11i64], offset: v[12i64] });
+            RawScanoutTarget:t = raw fb_open_raw(memory[0i64...memory.len], ScanoutDesc{ format: f, layout: l, width: v[9i64], height: v[10i64], pitch: v[11i64], offset: v[12i64], words: (c.n[5i64] != 0i64) });
             drop play(@t, c.n[4i64] != 0i64, b[0i64...c.to], c.from + 104i64, @o);
         }
         at = c.to;

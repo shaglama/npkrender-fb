@@ -61,6 +61,8 @@ step "WP-14, WP-15, WP-21, WP-22 screens through DRM/KMS (AT-FB-17 to 19)" pytho
 step "WP-16, WP-17, WP-23 whole frames, in parts and scrolled, next to the formulas (AT-FB-05, 20)" python3 -B tests/wp16_frames.py
 step "WP-18, WP-19 blurred backdrops and a pointer (AT-FB-21)" python3 -B tests/wp18_effects.py
 step "WP-20 sixteen pictures that stay as they are (AT-FB-20)" python3 -B tests/wp20_golden.py
+step "WP-24 what frames cost (AT-FB-22)" python3 -B tests/wp24_bench.py
+step "WP-26 the README" python3 -B tests/wp26_readme.py
 step "screens on a real kernel, where there is one to be read" python3 -B tests/vm_screens.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

@@ -13,8 +13,8 @@ pub func:format_of = PixelFormat(int64:k) pure never fails {
     }
 };
 
-// The case: format, nine numbers of a layout, width, height, pitch and offset of the target and its bytes, stride, width and height of the pixels, where they go, and what the target is filled
-// with before; then the pixels. The answer is whether it went well, and the target.
+// The case: format, nine numbers of a layout, width, height, pitch and offset of the target and its bytes, stride, width and height of the pixels, where they go, what the target is filled
+// with before, and whether it says that it begins with a whole word; then the pixels. The answer is whether it went well, and the target.
 func:run = NIL(string:path) never fails {
     FileBytes:file = raw load_file(path);
     fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
@@ -32,7 +32,7 @@ func:run = NIL(string:path) never fails {
             l = BitfieldLayout{ bytes: v[1i64], red_at: v[2i64], red_bits: v[3i64], green_at: v[4i64], green_bits: v[5i64], blue_at: v[6i64], blue_bits: v[7i64], alpha_at: v[8i64],
                                 alpha_bits: v[9i64] };
         }
-        ScanoutDesc:d = ScanoutDesc{ format: f, layout: l, width: v[10i64], height: v[11i64], pitch: v[12i64], offset: v[13i64] };
+        ScanoutDesc:d = ScanoutDesc{ format: f, layout: l, width: v[10i64], height: v[11i64], pitch: v[12i64], offset: v[13i64], words: v[21i64] != 0i64 };
         List<uint32>:p = raw list_init::<uint32>(64i64);
         i = c.from + 192i64;
         while (i + 4i64 <= c.to) decreases (c.to - i) {
@@ -57,7 +57,9 @@ pub func:proof_scanout = int32() never fails {
                                        blue_at: raw veil_any(6i64), blue_bits: raw veil_any(7i64), alpha_at: raw veil_any(8i64), alpha_bits: raw veil_any(9i64) };
     PixelFormat:f = raw format_of(raw veil_int(8i64, 0i64, 9i64));
     discard(raw flush_row_to_scanout(p[0i64...8i64], f, l, raw veil_any(1i64), raw veil_any(2i64), t[0i64...64i64]));
-    discard(raw scanout_is_good(ScanoutDesc{ format: f, layout: l, width: raw veil_any(1i64), height: raw veil_any(2i64), pitch: raw veil_any(3i64), offset: raw veil_any(4i64) }, raw veil_any(5i64)));
+    uint32[8]:q = [];
+    discard(raw flush_words_to_scanout(p[0i64...8i64], f, q[0i64...8i64]));
+    discard(raw scanout_is_good(ScanoutDesc{ format: f, layout: l, width: raw veil_any(1i64), height: raw veil_any(2i64), pitch: raw veil_any(3i64), offset: raw veil_any(4i64), words: false }, raw veil_any(5i64)));
     pass 0i32;
 };
 

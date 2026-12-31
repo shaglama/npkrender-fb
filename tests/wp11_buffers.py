@@ -165,7 +165,7 @@ for i in range(200):
                 s.tell(0)
             s.frame(scene, [(0, 0, 5, 5)])
     head = struct.pack("<13q", *layout, w, h, pitch, offset)
-    jobs.append(((1, room, FORMATS.index(fmt), 0, i % 3 != 0), head, script))
+    jobs.append(((1, room, FORMATS.index(fmt), 0, i % 3 != 0, i % 2), head, script))
     plains.append(((w, h, 0, 0, True), plain_script))
     given.append((w, h, fmt, layout, pitch, offset))
 

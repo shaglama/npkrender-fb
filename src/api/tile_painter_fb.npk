@@ -17,6 +17,7 @@ fixed int64:INKS = 8i64;
 pub struct:TilePainter = {
     TileAlphaStack:tiles;           // the pixels of layers and masks, and the coverage of clips
     List<uint32>:saved;             // what was there before a clip
+    List<Group>:groups;             // that are open
     List<TextInk>:inks;             // the last colours of text
     int64:next_ink;
     int64:width; int64:height;      // of the target
@@ -25,7 +26,7 @@ pub struct:TilePainter = {
 };
 
 pub func:tile_painter = TilePainter(int64:width, int64:height) never fails {
-    TilePainter:p = TilePainter{ tiles: raw tile_stack(MOST_GROUPS + 1i64), saved: raw list_init::<uint32>(1i64), inks: raw list_init::<TextInk>(INKS), next_ink: 0i64, width: width, height: height,
+    TilePainter:p = TilePainter{ tiles: raw tile_stack(MOST_GROUPS + 1i64), saved: raw list_init::<uint32>(1i64), groups: raw list_init::<Group>(MOST_GROUPS), inks: raw list_init::<TextInk>(INKS), next_ink: 0i64, width: width, height: height,
                                  quality: FbQuality.Full, backdrops: raw list_init::<BackdropImage>(1i64) };
     int64:n = TILE_PIXELS * (MOST_GROUPS + 1i64);
     while (p.saved.count < n) decreases (n - p.saved.count) { drop list_push(@p.saved, 0u32); }
@@ -115,12 +116,36 @@ func:gradient_colours = NIL(FbCmdList->:l, int64:gradient, int64:x0, int64:y, ui
     pass NIL;
 };
 
+// The whole width of a tile.
+func:fill_sixteen = NIL(uint32[]:d, uint32:c) never fails {
+    if (d.len != 16i64) { pass NIL; }
+    d[0i64] = c; d[1i64] = c; d[2i64] = c; d[3i64] = c;
+    d[4i64] = c; d[5i64] = c; d[6i64] = c; d[7i64] = c;
+    d[8i64] = c; d[9i64] = c; d[10i64] = c; d[11i64] = c;
+    d[12i64] = c; d[13i64] = c; d[14i64] = c; d[15i64] = c;
+    pass NIL;
+};
+
 // --- Commands. `d` begins at the corner (tx, ty) of the tile, its rows are `stride` pixels apart, and r is not empty and inside of the tile.
 
-func:draw_rect = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+func:draw_rect = NIL(FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
     RectPx:q = raw common_pixels(r, RectPx{ x0: c.box.x0 >> 6i64, y0: c.box.y0 >> 6i64, x1: c.box.x1 >> 6i64, y1: c.box.y1 >> 6i64 });
     int64:w = q.x1 - q.x0;
     int64:y = q.y0;
+    // Most rectangles have one colour and square corners
+    if ((c.paint == FbPaint.Solid) && (c.round_clip < 0i64)) {
+        uint32:color = c.color;
+        if ((w == 16i64) && ((color >> 24u32) == 255u32)) {
+            while (y < q.y1) decreases (q.y1 - y) { drop fill_sixteen(d[((y - ty) * stride)...(((y - ty) * stride) + 16i64)], color); y = y + 1i64; }
+            pass NIL;
+        }
+        while (y < q.y1) decreases (q.y1 - y) {
+            int64:at = ((y - ty) * stride) + (q.x0 - tx);
+            drop blend_solid_row(d[at...(at + w)], color);
+            y = y + 1i64;
+        }
+        pass NIL;
+    }
     while (y < q.y1) decreases (q.y1 - y) {
         int64:at = ((y - ty) * stride) + (q.x0 - tx);
         uint32[]:row = d[at...(at + w)];
@@ -137,11 +162,11 @@ func:draw_rect = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, u
     pass NIL;
 };
 
-func:has_border = bool(FbPrimCmd:c) pure never fails {
+func:has_border = bool(FbPrimCmd->:c) never fails {
     pass ((c.border_color != 0u32) && ((c.border.top > 0i64) || (c.border.right > 0i64) || (c.border.bottom > 0i64) || (c.border.left > 0i64)));
 };
 
-func:draw_round_rect = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+func:draw_round_rect = NIL(FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
     RoundBox:b = raw round_box(c.box, c.radii);
     bool:bordered = raw has_border(c);
     InnerBox:inner = raw inner_box(b, c.border);
@@ -179,7 +204,7 @@ func:draw_round_rect = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64
     pass NIL;
 };
 
-func:draw_shadow = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+func:draw_shadow = NIL(FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
     ShadowBox:s = raw shadow_box(c.box, c.radii, c.sigma, c.dx, c.dy, c.spread, c.inset);
     if (s.none && (!c.inset)) { pass NIL; }
     RoundBox:around = raw round_box(c.box, c.radii);
@@ -238,7 +263,7 @@ func:draw_shadow = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty,
     pass NIL;
 };
 
-func:draw_strips = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+func:draw_strips = NIL(FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
     uint8[256]:tile = [];
     TileCover:k = raw strips_in_tile(l, c.from, c.count, tx, ty, tile[0i64...256i64]);
     if (k == TileCover.Nothing) { pass NIL; }
@@ -268,7 +293,7 @@ func:draw_strips = NIL(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty,
 #[derive(Copy)]
 struct:PagePart = { bool:ok; RectPx:r; int64:from; int64:stride; };
 
-func:part_of_page = PagePart(FbPages->:pages, int64:i, FbPrimCmd:c, RectPx:r) never fails {
+func:part_of_page = PagePart(FbPages->:pages, int64:i, FbPrimCmd->:c, RectPx:r) never fails {
     int64:x = (raw clamp_coord(c.box.x0)) >> 6i64;
     int64:y = (raw clamp_coord(c.box.y0)) >> 6i64;
     int64:w = pages.pages[i].width;
@@ -279,7 +304,7 @@ func:part_of_page = PagePart(FbPages->:pages, int64:i, FbPrimCmd:c, RectPx:r) ne
     pass PagePart{ ok: !(raw pixels_are_empty(q)), r: q, from: ((sy + q.y0 - y) * w) + sx + q.x0 - x, stride: w };
 };
 
-func:draw_picture = NIL(FbPages->:pages, FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
+func:draw_picture = NIL(FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride) never fails {
     int64:i = raw page_place(pages, c.page);
     if (i < 0i64) { pass NIL; }
     if (pages.pages[i].format != FbPageFormat.Bgra8Premul) { pass NIL; }
@@ -309,7 +334,7 @@ func:draw_picture = NIL(FbPages->:pages, FbCmdList->:l, FbPrimCmd:c, RectPx:r, i
     pass NIL;
 };
 
-func:draw_glyph = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride, bool:linear) never fails {
+func:draw_glyph = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride, bool:linear) never fails {
     int64:i = raw page_place(pages, c.page);
     if (i < 0i64) { pass NIL; }
     FbPageFormat:f = pages.pages[i].format;
@@ -320,6 +345,15 @@ func:draw_glyph = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd
     int64:ink = raw ink_for(p, c.color);
     int64:w = q.x1 - q.x0;
     int64:y = q.y0;
+    if ((f == FbPageFormat.R8Unorm) && (c.round_clip < 0i64)) {
+        while (y < q.y1) decreases (q.y1 - y) {
+            int64:at = ((y - ty) * stride) + (q.x0 - tx);
+            int64:from = part.from + ((y - q.y0) * part.stride);
+            drop blit_glyph_r8_row(d[at...(at + w)], pages.pages[i].cover[from...(from + w)], @p.inks[ink], linear);
+            y = y + 1i64;
+        }
+        pass NIL;
+    }
     while (y < q.y1) decreases (q.y1 - y) {
         int64:at = ((y - ty) * stride) + (q.x0 - tx);
         int64:from = part.from + ((y - q.y0) * part.stride);
@@ -360,7 +394,7 @@ func:draw_glyph = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd
     pass NIL;
 };
 
-func:draw_cmd = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride, bool:linear) never fails {
+func:draw_cmd = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint32[]:d, int64:stride, bool:linear) never fails {
     pick (c.kind) {
         (FbPrimKind.OpaqueRect) { drop draw_rect(l, c, r, tx, ty, d, stride); },
         (FbPrimKind.RRectSdf) { drop draw_round_rect(l, c, r, tx, ty, d, stride); },
@@ -379,10 +413,13 @@ func:draw_cmd = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, FbPrimCmd:c
 enum:GroupKind = { Through; Clip; Layer; Mask; };
 
 #[derive(Copy)]
-struct:Group = { GroupKind:kind; int64:below; int64:cmd; };     // the tile that is drawn into outside of it: that of a group, or -1 for the frame
+struct:Closing = { int64:opacity; FbBlend:blend; bool:luminance; };
+
+#[derive(Copy)]
+struct:Group = { GroupKind:kind; int64:below; Closing:closing; };       // the tile that is drawn into outside of it: that of a group, or -1 for the frame
 
 // What is behind a tile of a clip: how much of it is covered. `cov` gets the coverage of each pixel.
-func:clip_cover = TileCover(FbCmdList->:l, FbPrimCmd:c, RectPx:r, int64:tx, int64:ty, uint8[]:cov) never fails {
+func:clip_cover = TileCover(FbCmdList->:l, FbPrimCmd->:c, RectPx:r, int64:tx, int64:ty, uint8[]:cov) never fails {
     if (cov.len != 256i64) { pass TileCover.Nothing; }
     if (c.count > 0i64) { if ((raw strips_in_tile(l, c.from, c.count, tx, ty, cov)) == TileCover.Nothing) { pass TileCover.Nothing; } }
     else {
@@ -463,7 +500,6 @@ pub func:draw_tile = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, TileGr
     int64:y = 0i64;
     // Unless something covers all of it, it begins without anything
     if (!(raw is_closed(g, column, row))) { while (y < h) decreases (h - y) { drop fill_row(base[(y * stride)...((y * stride) + w)], 0u32); y = y + 1i64; } }
-    Group[33]:groups = [];
     int64:depth = 0i64;
     int64:into = -1i64;                 // the tile of a group that is drawn into, or -1
     int64:layers = 0i64;
@@ -476,11 +512,11 @@ pub func:draw_tile = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, TileGr
             if (i == skip_to) { skip_to = -1i64; }
             continue;
         }
-        FbPrimCmd:c = l.cmds[i];
+        FbPrimCmd->:c = @l.cmds[i];
         RectPx:r = raw common_pixels(tile, g.clips[i]);
         if (raw opens_group(c.kind)) {
             if (depth >= MOST_GROUPS) { skip_to = g.mates[i]; continue; }
-            Group:q = Group{ kind: GroupKind.Through, below: into, cmd: i };
+            Group:q = Group{ kind: GroupKind.Through, below: into, closing: Closing{ opacity: c.opacity, blend: c.blend, luminance: c.luminance } };
             int64:slot = depth;
             if (c.kind == FbPrimKind.PushClip) {
                 TileCover:v = raw clip_cover(l, c, r, tx, ty, p.tiles.cover[(256i64 * slot)...(256i64 * slot + 256i64)]);
@@ -502,8 +538,8 @@ pub func:draw_tile = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, TileGr
                         FbPrimCmd:tint = NO_CMD;
                         tint.color = raw scaled(c.color, opacity =>! uint32);
                         tint.box = RectQ6{ x0: r.x0 << 6i64, y0: r.y0 << 6i64, x1: r.x1 << 6i64, y1: r.y1 << 6i64 };
-                        if (into < 0i64) { drop draw_rect(l, tint, r, tx, ty, base, stride); }
-                        else { drop draw_rect(l, tint, r, tx, ty, p.tiles.pixels[(256i64 * into)...(256i64 * into + 256i64)], 16i64); }
+                        if (into < 0i64) { drop draw_rect(l, @tint, r, tx, ty, base, stride); }
+                        else { drop draw_rect(l, @tint, r, tx, ty, p.tiles.pixels[(256i64 * into)...(256i64 * into + 256i64)], 16i64); }
                     }
                 }
                 q.kind = is (c.kind == FbPrimKind.PushLayer) : GroupKind.Layer : GroupKind.Mask;
@@ -511,13 +547,13 @@ pub func:draw_tile = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, TileGr
                 into = slot;
                 layers = layers + 1i64;
             }
-            groups[depth] = q;
+            if (depth < p.groups.count) { p.groups[depth] = q; } else { drop list_push(@p.groups, q); }
             depth = depth + 1i64;
         }
         else if (c.kind == FbPrimKind.Pop) {
             if (depth == 0i64) { continue; }
             depth = depth - 1i64;
-            Group:q = groups[depth];
+            Group:q = p.groups[depth];
             int64:slot = depth;
             if (q.kind == GroupKind.Clip) {
                 if (into < 0i64) { drop keep_covered_tile(base, stride, p.saved[(256i64 * slot)...(256i64 * slot + 256i64)], p.tiles.cover[(256i64 * slot)...(256i64 * slot + 256i64)], w, h); }
@@ -528,7 +564,7 @@ pub func:draw_tile = NIL(TilePainter->:p, FbPages->:pages, FbCmdList->:l, TileGr
             }
             else if (q.kind != GroupKind.Through) {
                 layers = layers - 1i64;
-                FbPrimCmd:o = l.cmds[q.cmd];
+                Closing:o = q.closing;
                 y = 0i64;
                 while (y < h) decreases (h - y) {
                     uint32[16]:line = [];
@@ -565,7 +601,7 @@ func:backdrop_in_group = NIL(TilePainter->:p, int64:cmd, int64:opacity, RectPx:r
 };
 
 // A row of a layer onto what is below it, or of a mask onto its layer.
-func:close_row = NIL(uint32[]:d, fixed uint32[]:s, FbPrimCmd:c, GroupKind:kind) never fails {
+func:close_row = NIL(uint32[]:d, fixed uint32[]:s, Closing:c, GroupKind:kind) never fails {
     if (kind == GroupKind.Mask) { drop mask_row(d, s, c.luminance); }
     else { drop blend_mode_row(d, s, (raw low(raw high(c.opacity, 0i64), 255i64)) =>! uint32, c.blend); }
     pass NIL;

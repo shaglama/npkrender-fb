@@ -88,9 +88,8 @@ impl:DrmKmsTarget<KmsMock>:Watched = {
 // The case: the size of the screen, what its kernel lacks, and as bits whether the frame is kept (1), three buffers are wanted (2), 16 bits for a pixel (4), the old calls (8); a mode by its width
 // and height when n[4] isn't 0, with the refresh rate n[5]. Then a script. A width of 0: the calls of the system itself, for files that are no screens.
 func:no_screens = NIL() never fails {
-    uint8[10]:nothing = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
-    DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms(nothing[0i64...10i64], DEFAULT_DRM_OPTIONS);
-    DrmKmsTarget<SysKms>:u = raw fb_open_drm_kms(nothing[0i64...9i64], DEFAULT_DRM_OPTIONS);
+    DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms("/dev/null", DEFAULT_DRM_OPTIONS);
+    DrmKmsTarget<SysKms>:u = raw fb_open_drm_kms("", DEFAULT_DRM_OPTIONS);
     DrmKmsTarget<SysKms>:v = raw fb_open_drm_kms_from_fd(-5i64, DEFAULT_DRM_OPTIONS);
     DrmKmsTarget<SysKms>:w = raw fb_open_drm_kms_from_fd(0i64, DEFAULT_DRM_OPTIONS);
     uint8[1]:none = [];

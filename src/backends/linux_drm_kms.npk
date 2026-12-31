@@ -629,8 +629,8 @@ pub func:fb_drm_close<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
     pass NIL;
 };
 
-// A device by its path, which ends with a 0: "/dev/dri/card0".
-pub func:fb_open_drm_kms = DrmKmsTarget<SysKms>(uint8[]:path, DrmOptions:options) never fails { pass (raw fb_open_drm_kms_on(raw sys_open(path), options)); };
+// A device by its path, like "/dev/dri/card0".
+pub func:fb_open_drm_kms = DrmKmsTarget<SysKms>(string:path, DrmOptions:options) never fails { pass (raw fb_open_drm_kms_on(raw sys_open(path), options)); };
 
 // One that logind has opened (TakeDevice). It says who is master, and closes the file.
 pub func:fb_open_drm_kms_from_fd = DrmKmsTarget<SysKms>(int64:handle, DrmOptions:options) never fails {

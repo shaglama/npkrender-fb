@@ -1,0 +1,18 @@
+mod:npkrender_fb_api;
+
+// Everything that other repositories use of npkrender-fb. What isn't here may change at any time.
+pub use "../contracts/pixel_scanout.npk".*;
+pub use "../contracts/primitives_fb.npk".*;
+pub use "../contracts/fb_target.npk".*;
+pub use "../damage/dirty_region.npk".{DirtyRegion, dirty_region, add_damage, damage_everything, clear_damage, damage_bounds};
+pub use "../kernels/gradient_blend_simd.npk".{build_gradient_ramp_1024, gradient_is_good, multiplied};
+pub use "../kernels/sparse_strips.npk".{StripBuilder, StripRange, strip_builder, flatten_path_to_strips_q6, strips_to_mask, PATH_MOVE, PATH_LINE, PATH_QUAD, PATH_CUBIC, PATH_CLOSE};
+pub use "./fb_renderer.npk".{FbRenderer, FbFrame, fb_renderer, fb_render_frame, fb_set_quality, fb_set_cursor, fb_move_cursor, fb_forget};
+pub use "./atlas_shelf_fb.npk".{FbError, FbPageFormat, FbPageId, FbPageResult, FbPages, NO_PAGE, fb_page_create, fb_page_write_rect, fb_page_destroy};
+pub use "./perf_counters_fb.npk".{FbCounters};
+pub use "../backends/headless_mem.npk".*;
+pub use "../backends/kms_io.npk".{KmsIo, SysKms, KMS_REFUSED};
+pub use "../backends/linux_fbdev.npk".{FbdevTarget, FbdevFault, fb_open_fbdev, fb_open_fbdev_on, fb_fbdev_forget, fb_fbdev_close, fb_emergency_text_mode};
+pub use "../backends/linux_drm_kms.npk".{DrmKmsTarget, DrmOptions, DrmMode, DrmFault, DrmFormat, OutputChange, DEFAULT_DRM_OPTIONS, fb_open_drm_kms, fb_open_drm_kms_on, fb_open_drm_kms_from_fd,
+    fb_drm_set_mode, fb_drm_rescan_outputs, fb_drm_scanout_formats, fb_drm_import_dmabuf, fb_drm_remove_imported, fb_drm_close};
+pub use "../backends/linux_drm_atomic_flip.npk".{fb_drm_event_fd, fb_drm_dispatch_events, fb_drm_pause, fb_drm_resume, fb_drm_present_imported};
