@@ -375,7 +375,7 @@ func:blur_backdrops = bool(FbRenderer->:r, FbPages->:pages, FbCmdList->:l) never
         i = i + 1i64;
     }
     // Those of layers that are gone
-    while (r.painter.backdrops.count > n) decreases r.painter.backdrops.count { discard(raw list_pop(@r.painter.backdrops)); }
+    if (r.painter.backdrops.count > n) { drop list_truncate(@r.painter.backdrops, n); }
     pass true;
 };
 

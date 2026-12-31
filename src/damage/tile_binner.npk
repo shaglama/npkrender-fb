@@ -125,7 +125,7 @@ pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) n
         if (kind == FbPrimKind.Pop) {
             if (depth == 0i64) { pass false; }
             mate = g.groups[depth - 1i64];
-            discard(raw list_pop(@g.groups));
+            drop list_truncate(@g.groups, g.groups.count - 1i64);
             g.mates[mate] = i;
             clip = g.clips[mate];
             depth = depth - 1i64;

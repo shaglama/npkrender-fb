@@ -220,7 +220,7 @@ func:take_modes<T: KmsIo> = bool(DrmKmsTarget<T>->:t, Output:o) never fails {
         if (i < t.modes.count) { t.modes[i] = m; } else { drop list_push(@t.modes, m); }
         i = i + 1i64;
     }
-    while (t.modes.count > o.modes) decreases t.modes.count { discard(raw list_pop(@t.modes)); }
+    if (t.modes.count > o.modes) { drop list_truncate(@t.modes, o.modes); }
     pass others;
 };
 

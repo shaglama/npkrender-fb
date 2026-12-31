@@ -283,7 +283,7 @@ pub func:fb_pool_retire = int64(SealedShmSwapPool->:p) never fails {
         }
         i = i + 1i64;
     }
-    while (p.replaced.count > kept) decreases p.replaced.count { discard(raw list_pop(@p.replaced)); }
+    if (p.replaced.count > kept) { drop list_truncate(@p.replaced, kept); }
     pass kept;
 };
 
