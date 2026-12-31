@@ -361,6 +361,27 @@ func:coverage_of = int64(int64:area, bool:even_odd) pure never fails {
 #[derive(Copy)]
 pub struct:StripRange = { bool:ok; int64:from; int64:count; RectPx:bounds; };       // not ok when the outline has too many pixels on its edges
 
+// Makes the clip as high as what the cells touch, in whole groups of four rows.
+func:leave_empty_rows = NIL(StripBuilder->:b) never fails {
+    int64:n = b.cells.count;
+    int64:first = b.clip.y1 - b.clip.y0;
+    int64:last = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:row = b.cells[i].key >> 32i64;
+        if (row < first) { first = row; }
+        if (row > last) { last = row; }
+        i = i + 1i64;
+    }
+    first = first & -4i64;
+    b.clip.y1 = raw low(b.clip.y1, b.clip.y0 + (last | 3i64) + 1i64);
+    if (first <= 0i64) { pass NIL; }
+    b.clip.y0 = b.clip.y0 + first;
+    i = 0i64;
+    while (i < n) decreases (n - i) { b.cells[i].key = b.cells[i].key - (first << 32i64); i = i + 1i64; }
+    pass NIL;
+};
+
 // Makes the strips of an outline inside of a clip, behind those that the list has.
 pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:path, bool:even_odd, RectPx:clip, FbCmdList->:out) never fails {
     int64:first = out.strips.count;
@@ -379,6 +400,9 @@ pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:
         pass r;
     }
     if (b.cells.count == 0i64) { pass r; }
+    // From here on only the rows that it touches: `clip` may be far larger
+    drop leave_empty_rows(b);
+    c = b.clip;
     int64:rows = c.y1 - c.y0;
     drop sort_cells(b, rows);
     r.bounds = RectPx{ x0: c.x1, y0: c.y1, x1: c.x0, y1: c.y0 };
