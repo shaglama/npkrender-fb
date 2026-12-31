@@ -1,0 +1,591 @@
+mod:kms_mock;
+
+// A kernel with one graphics card, for tests of the screens: two crtcs, four planes, three connectors, and everything that programs make and give back. It can lack what older kernels and
+// smaller drivers lack, refuse any call, and lose its screen. What a real one would do wrong with, or a real screen would show as a fault, is counted in `faults`.
+use "../src/backends/kernel_abi.npk".{DRM_GEM_CLOSE, DRM_GET_CAP, DRM_SET_CLIENT_CAP, DRM_SET_MASTER, DRM_DROP_MASTER, DRM_PRIME_FD_TO_HANDLE, DRM_GETRESOURCES, DRM_GETCRTC, DRM_SETCRTC, DRM_GETENCODER, DRM_GETCONNECTOR,
+    DRM_GETPROPERTY, DRM_GETPROPBLOB, DRM_RMFB, DRM_PAGE_FLIP, DRM_DIRTYFB, DRM_CREATE_DUMB, DRM_MAP_DUMB, DRM_DESTROY_DUMB, DRM_GETPLANERESOURCES, DRM_GETPLANE, DRM_ADDFB2, DRM_OBJ_GETPROPERTIES,
+    DRM_ATOMIC, DRM_CREATEPROPBLOB, DRM_DESTROYPROPBLOB, DRM_CLOSEFB};
+use "../src/backends/kms_io.npk".*;
+use "../src/backends/linux_drm_kms.npk".*;
+
+// What it lacks, or does differently
+pub fixed int64:NO_DUMB = 1i64;
+pub fixed int64:NO_NEW_CALLS = 2i64;        // atomic
+pub fixed int64:NEW_CALLS_REFUSE = 4i64;    // it has them, and none of them works
+pub fixed int64:NO_CLOSEFB = 8i64;
+pub fixed int64:NO_DAMAGE = 16i64;
+pub fixed int64:NO_FLIP = 32i64;            // of the old calls
+pub fixed int64:NO_DIRTY = 64i64;
+pub fixed int64:NO_MODIFIERS = 128i64;
+pub fixed int64:SHORT_BUFFERS = 256i64;     // smaller than their rows need
+pub fixed int64:NO_SCREEN = 512i64;
+pub fixed int64:CONSOLE_OFF = 1024i64;      // the crtc shows nothing in the beginning
+pub fixed int64:NO_PLANES = 2048i64;
+pub fixed int64:LOGIND = 4096i64;           // the program is master from the beginning, and has no say in it
+
+fixed int64:BOOT_FB = 900i64;               // what the console shows
+fixed int64:CRTC_A = 41i64;
+fixed int64:CRTC_B = 42i64;
+
+#[derive(Copy)]
+struct:MockThing = { int64:id; int64:kind; int64:a; int64:b; int64:c; int64:address; int64:bytes; };        // kind: 1 a dumb buffer, 2 a framebuffer (width, height, its buffer), 3 a blob, 4 an imported handle
+
+pub struct:KmsMock = {
+    int64:lacks;
+    int64:width; int64:height;      // of the mode that the screen prefers
+    int64:modes_now;                // which list of modes it has
+    bool:plugged;
+    bool:master;
+    bool:somebody;                  // another session is master
+    List<MockThing>:things;
+    int64:next_id;
+    int64:mapped;                   // how many buffers are
+    int64:fb;                       // on the crtc of the screen
+    int64:lit;                      // whether it is
+    int64:mode_width; int64:mode_height;
+    int64:crtc;                     // the one that the screen is on
+    int64:pending; int64:pending_data;
+    List<int64>:events;             // of 4 bytes each
+    List<int64>:log;                // every request
+    int64:refuse_in;                // the call that is refused, counted down, or 0
+    int64:faults;
+    int64:last_fault;
+    List<int64>:damage;             // four numbers for each rectangle of the last commit or DIRTYFB
+    int64:tests;                    // commits that were only tried
+};
+
+pub func:kms_mock = KmsMock(int64:width, int64:height, int64:lacks) never fails {
+    pass KmsMock{ lacks: lacks, width: width, height: height, modes_now: 0i64, plugged: (lacks & NO_SCREEN) == 0i64, master: (lacks & LOGIND) != 0i64, somebody: false, things: raw list_init::<MockThing>(8i64),
+                  next_id: 1000i64, mapped: 0i64, fb: is ((lacks & CONSOLE_OFF) == 0i64) : BOOT_FB : 0i64, lit: is ((lacks & CONSOLE_OFF) == 0i64) : 1i64 : 0i64, mode_width: 720i64, mode_height: 400i64,
+                  crtc: CRTC_B, pending: 0i64, pending_data: 0i64, events: raw list_init::<int64>(8i64), log: raw list_init::<int64>(64i64), refuse_in: 0i64, faults: 0i64, last_fault: 0i64,
+                  damage: raw list_init::<int64>(8i64), tests: 0i64 };
+};
+
+func:peek = int64(int64:address, int64:size) never fails {
+    if (address == 0i64) { pass 0i64; }
+    fixed uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), size);
+    uint64:v = 0u64;
+    int64:i = size;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8u64) | (b[i] => uint64); }
+    pass (v =>! int64);
+};
+
+func:poke = NIL(int64:address, int64:size, int64:value) never fails {
+    if (address == 0i64) { pass NIL; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), size);
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { b[i] = ((value >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+func:fault = NIL(KmsMock->:m, int64:number) never fails {
+    m.faults = m.faults + 1i64;
+    m.last_fault = number;
+    pass NIL;
+};
+
+func:thing = int64(KmsMock->:m, int64:id, int64:kind) never fails {
+    int64:i = 0i64;
+    while (i < m.things.count) decreases (m.things.count - i) {
+        if ((m.things[i].id == id) && (m.things[i].kind == kind)) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+func:add_thing = int64(KmsMock->:m, int64:kind, int64:a, int64:b, int64:c, int64:address, int64:bytes) never fails {
+    m.next_id = m.next_id + 1i64;
+    drop list_push(@m.things, MockThing{ id: m.next_id, kind: kind, a: a, b: b, c: c, address: address, bytes: bytes });
+    pass m.next_id;
+};
+
+func:take_thing = bool(KmsMock->:m, int64:id, int64:kind) never fails {
+    int64:i = raw thing(m, id, kind);
+    if (i < 0i64) { pass false; }
+    MockThing:last = m.things[m.things.count - 1i64];
+    m.things[i] = last;
+    discard(raw list_pop(@m.things));
+    pass true;
+};
+
+// --- Lists
+
+// Writes numbers of 4 bytes where a pointer in the structure says, when there is room for all, and how many there are.
+func:hand_out = NIL(int64:pointer_at, int64:count_at, fixed int64[]:values) never fails {
+    int64:to = raw peek(pointer_at, 8i64);
+    int64:room = raw peek(count_at, 4i64);
+    if ((to != 0i64) && (room >= values.len)) {
+        int64:i = 0i64;
+        while (i < values.len) decreases (values.len - i) { drop poke(to + (4i64 * i), 4i64, values[i]); i = i + 1i64; }
+    }
+    drop poke(count_at, 4i64, values.len);
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:MockMode = { int64:width; int64:height; int64:refresh; bool:preferred; };
+
+func:mock_mode = MockMode(KmsMock->:m, int64:i) never fails {
+    int64:w = m.width;
+    int64:h = m.height;
+    if (m.modes_now == 1i64) { w = w + 8i64; h = h + 5i64; }
+    pick (i) {
+        (0i64) { pass MockMode{ width: w + 16i64, height: h, refresh: 60i64, preferred: false }; },
+        (1i64) { pass MockMode{ width: w, height: h, refresh: is (m.modes_now == 2i64) : 75i64 : 60i64, preferred: true }; },
+        (2i64) { pass MockMode{ width: m.width, height: m.height, refresh: is (m.modes_now == 3i64) : 60i64 : 30i64, preferred: false }; },
+        (*)    { pass MockMode{ width: w / 2i64, height: h / 2i64, refresh: 60i64, preferred: false }; }
+    }
+};
+
+fixed int64:MOCK_MODES = 4i64;
+
+func:connector_call = bool(KmsMock->:m, int64:a) never fails {
+    int64:id = raw peek(a + 48i64, 4i64);
+    if ((id < 31i64) || (id > 33i64)) { pass false; }
+    bool:here = ((id == 32i64) && m.plugged) || ((id == 33i64) && ((m.lacks & NO_SCREEN) == 0i64));
+    drop poke(a + 60i64, 4i64, is (here) : 1i64 : 2i64);
+    drop poke(a + 64i64, 4i64, is (id == 32i64) : 344i64 : 0i64);
+    drop poke(a + 68i64, 4i64, is (id == 32i64) : 194i64 : 0i64);
+    // The third one has the first crtc, and doesn't say what it can do
+    drop poke(a + 44i64, 4i64, is (id == 33i64) : 51i64 : (is ((id == 32i64) && (m.lit == 1i64)) : 52i64 : 0i64));
+    int64[2]:encoders = [51i64, 52i64];
+    drop hand_out(a, a + 40i64, encoders[0i64...2i64]);
+    int64:to = raw peek(a + 8i64, 8i64);
+    int64:room = raw peek(a + 32i64, 4i64);
+    int64:n = is (here && (id == 32i64)) : MOCK_MODES : 0i64;
+    if ((to != 0i64) && (room >= n)) {
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            MockMode:q = raw mock_mode(m, i);
+            int64:at = to + (68i64 * i);
+            int64:k = 0i64;
+            while (k < 68i64) decreases (68i64 - k) { drop poke(at + k, 1i64, 0i64); k = k + 1i64; }
+            drop poke(at, 4i64, q.width * q.height * q.refresh / 1000i64);
+            drop poke(at + 4i64, 2i64, q.width);
+            drop poke(at + 14i64, 2i64, q.height);
+            drop poke(at + 24i64, 4i64, q.refresh);
+            drop poke(at + 32i64, 4i64, is (q.preferred) : 72i64 : 64i64);
+            drop poke(at + 36i64, 1i64, 77i64);
+            i = i + 1i64;
+        }
+    }
+    drop poke(a + 32i64, 4i64, n);
+    pass true;
+};
+
+// --- Properties
+
+func:name_of = string(int64:prop) never fails {
+    pick (prop) {
+        (101i64) { pass "CRTC_ID"; }, (102i64) { pass "EDID"; }, (103i64) { pass "DPMS"; }, (111i64) { pass "ACTIVE"; }, (112i64) { pass "MODE_ID"; }, (113i64) { pass "OUT_FENCE_PTR"; },
+        (121i64) { pass "type"; }, (122i64) { pass "FB_ID"; }, (123i64) { pass "IN_FORMATS"; }, (124i64) { pass "SRC_X"; }, (125i64) { pass "SRC_Y"; }, (126i64) { pass "SRC_W"; },
+        (127i64) { pass "SRC_H"; }, (128i64) { pass "CRTC_X"; }, (129i64) { pass "CRTC_Y"; }, (130i64) { pass "CRTC_W"; }, (131i64) { pass "CRTC_H"; }, (132i64) { pass "FB_DAMAGE_CLIPS"; },
+        (*) { pass "rotation"; }
+    }
+};
+
+func:props_call = bool(KmsMock->:m, int64:a) never fails {
+    int64:object = raw peek(a + 20i64, 4i64);
+    int64:kind = raw peek(a + 24i64, 4i64);
+    List<int64>:ids = raw list_init::<int64>(16i64);
+    List<int64>:values = raw list_init::<int64>(16i64);
+    if ((object >= 31i64) && (object <= 33i64) && (kind == 3233857728i64)) {
+        drop list_push(@ids, 102i64); drop list_push(@values, 0i64);
+        drop list_push(@ids, 103i64); drop list_push(@values, 0i64);
+        drop list_push(@ids, 101i64); drop list_push(@values, 0i64);
+    }
+    else if (((object == CRTC_A) || (object == CRTC_B)) && (kind == 3435973836i64)) {
+        drop list_push(@ids, 111i64); drop list_push(@values, m.lit);
+        drop list_push(@ids, 112i64); drop list_push(@values, 0i64);
+        drop list_push(@ids, 113i64); drop list_push(@values, 0i64);
+    }
+    else if ((object >= 61i64) && (object <= 64i64) && (kind == 4008636142i64)) {
+        int64:type = is (object == 61i64) : 0i64 : (is (object == 64i64) : 2i64 : 1i64);
+        int64:p = 122i64;
+        drop list_push(@ids, 121i64); drop list_push(@values, type);
+        while (p <= 133i64) decreases (134i64 - p) {
+            bool:there = (((p != 132i64) || ((m.lacks & NO_DAMAGE) == 0i64)) && ((p != 123i64) || ((m.lacks & NO_MODIFIERS) == 0i64)));
+            if (there) { drop list_push(@ids, is (p == 133i64) : 101i64 : p); drop list_push(@values, is (p == 123i64) : 777i64 : 0i64); }
+            p = p + 1i64;
+        }
+    }
+    else { drop fault(m, 1i64); pass false; }
+    int64:to = raw peek(a + 8i64, 8i64);
+    int64:i = 0i64;
+    if ((raw peek(a + 16i64, 4i64)) >= ids.count) { while (i < ids.count) decreases (ids.count - i) { drop poke(to + (8i64 * i), 8i64, values[i]); i = i + 1i64; } }
+    drop hand_out(a, a + 16i64, ids[0i64...ids.count]);
+    pass true;
+};
+
+func:prop_call = bool(KmsMock->:_~m, int64:a) never fails {
+    int64:id = raw peek(a + 16i64, 4i64);
+    if ((id < 101i64) || (id > 140i64)) { pass false; }
+    string:s = raw name_of(id);
+    fixed uint8[]:n = string_bytes(s);
+    int64:i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) { drop poke(a + 24i64 + i, 1i64, is (i < n.len) : n[i] => int64 : 0i64); i = i + 1i64; }
+    pass true;
+};
+
+// What the plane takes: two formats, plain and in tiles.
+func:blob_call = bool(KmsMock->:_~m, int64:a) never fails {
+    if ((raw peek(a, 4i64)) != 777i64) { pass false; }
+    int64:to = raw peek(a + 8i64, 8i64);
+    if ((raw peek(a + 4i64, 4i64)) >= 80i64) {
+        int64[8]:head = [1i64, 0i64, 2i64, 24i64, 2i64, 32i64, FOURCC_XRGB8888, FOURCC_RGB565];
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop poke(to + (4i64 * i), 4i64, head[i]); i = i + 1i64; }
+        drop poke(to + 32i64, 8i64, 3i64);
+        drop poke(to + 40i64, 8i64, 0i64);
+        drop poke(to + 48i64, 8i64, 0i64);
+        drop poke(to + 56i64, 8i64, 1i64);
+        drop poke(to + 64i64, 8i64, 0i64);
+        drop poke(to + 72i64, 8i64, 144115188075855873i64);
+    }
+    drop poke(a + 4i64, 4i64, 80i64);
+    pass true;
+};
+
+// --- Buffers
+
+func:round_up = int64(int64:v, int64:to) pure never fails { pass ((v + to - 1i64) / to) * to; };
+
+func:framebuffer_call = bool(KmsMock->:m, int64:a) never fails {
+    int64:handle = raw peek(a + 20i64, 4i64);
+    int64:i = raw thing(m, handle, 1i64);
+    if (i < 0i64) { i = raw thing(m, handle, 4i64); }
+    if (i < 0i64) { drop fault(m, 2i64); pass false; }
+    int64:w = raw peek(a + 4i64, 4i64);
+    int64:h = raw peek(a + 8i64, 4i64);
+    int64:format = raw peek(a + 12i64, 4i64);
+    int64:pitch = raw peek(a + 36i64, 4i64);
+    if (((raw peek(a + 16i64, 4i64)) != 0i64) && ((m.lacks & NO_MODIFIERS) != 0i64)) { drop fault(m, 3i64); pass false; }
+    int64:size = is (format == FOURCC_RGB565) : 2i64 : 4i64;
+    if (m.things[i].kind == 1i64) { if (((h - 1i64) * pitch) + (w * size) > m.things[i].bytes) { drop fault(m, 4i64); pass false; } }
+    drop poke(a, 4i64, raw add_thing(m, 2i64, w, h, handle, pitch, format));
+    pass true;
+};
+
+// --- Commits
+
+func:rect_in = NIL(KmsMock->:m, int64:x0, int64:y0, int64:x1, int64:y1) never fails {
+    if ((x0 < 0i64) || (y0 < 0i64) || (x1 <= x0) || (y1 <= y0) || (x1 > m.mode_width) || (y1 > m.mode_height)) { drop fault(m, 5i64); }
+    drop list_push(@m.damage, x0);
+    drop list_push(@m.damage, y0);
+    drop list_push(@m.damage, x1);
+    drop list_push(@m.damage, y1);
+    pass NIL;
+};
+
+func:commit_call = bool(KmsMock->:m, int64:a) never fails {
+    if ((m.lacks & NEW_CALLS_REFUSE) != 0i64) { pass false; }
+    if (!m.master || m.somebody) { pass false; }
+    int64:flags = raw peek(a, 4i64);
+    bool:only_test = ((flags & 256i64) != 0i64);
+    bool:may_set = ((flags & 1024i64) != 0i64);
+    bool:waits = ((flags & 512i64) == 0i64);
+    int64:objects = raw peek(a + 8i64, 8i64);
+    int64:counts = raw peek(a + 16i64, 8i64);
+    int64:prop = raw peek(a + 24i64, 8i64);
+    int64:value = raw peek(a + 32i64, 8i64);
+    int64:fb = m.fb;
+    int64:seen = 0i64;                  // a bit for each property from 101 on
+    int64:mode = 0i64;
+    int64:clips = 0i64;
+    int64[8]:box = [];                 // from where in the buffer, in 65536ths, to where on the screen
+    int64:i = 0i64;
+    while (i < (raw peek(a + 4i64, 4i64))) decreases (16i64 - i) {
+        int64:object = raw peek(objects + (4i64 * i), 4i64);
+        if ((object != 32i64) && (object != m.crtc) && (object != 62i64 + m.crtc - CRTC_A)) { drop fault(m, 6i64); }
+        int64:n = raw peek(counts + (4i64 * i), 4i64);
+        while (n > 0i64) decreases n {
+            int64:p = raw peek(prop, 4i64);
+            int64:v = raw peek(value, 8i64);
+            seen = seen | (1i64 << (p - 101i64));
+            if (p == 122i64) { fb = v; }
+            if (p == 112i64) { mode = v; }
+            if (p == 132i64) { clips = v; }
+            if ((p == 101i64) && (v != m.crtc)) { drop fault(m, 7i64); }
+            if ((p >= 124i64) && (p <= 131i64)) { box[p - 124i64] = v; }
+            prop = prop + 4i64;
+            value = value + 8i64;
+            n = n - 1i64;
+        }
+        i = i + 1i64;
+    }
+    int64:f = raw thing(m, fb, 2i64);
+    if (f < 0i64) { drop fault(m, 9i64); pass false; }
+    if (mode != 0i64) {
+        // Everything has to be said the first time
+        int64:all = 2141195265i64;           // 101, 111, 112, and 122 to 131 without 123
+        if ((seen & all) != all) { drop fault(m, 10i64); }
+        if (!may_set) { drop fault(m, 11i64); pass false; }
+        int64:b = raw thing(m, mode, 3i64);
+        if (b < 0i64) { drop fault(m, 12i64); pass false; }
+        int64:w = m.things[b].a;
+        int64:h = m.things[b].b;
+        if ((box[0i64] != 0i64) || (box[1i64] != 0i64) || (box[2i64] != w << 16i64) || (box[3i64] != h << 16i64) || (box[4i64] != 0i64) || (box[5i64] != 0i64) || (box[6i64] != w) || (box[7i64] != h)) {
+            drop fault(m, 8i64);
+        }
+        if (only_test) { m.tests = m.tests + 1i64; pass true; }
+        if (m.tests == 0i64) { drop fault(m, 13i64); }
+        m.mode_width = m.things[b].a;
+        m.mode_height = m.things[b].b;
+        m.lit = 1i64;
+    } else {
+        if ((seen & 2141195265i64) != 2097152i64) { drop fault(m, 14i64); }          // the framebuffer, and nothing else but the damage
+        if (m.lit == 0i64) { drop fault(m, 15i64); pass false; }
+    }
+    if ((m.things[f].a != m.mode_width) || (m.things[f].b != m.mode_height)) { drop fault(m, 16i64); pass false; }
+    if (m.pending != 0i64) {
+        // One that waits lets the flip before it end first
+        if (!waits) { drop fault(m, 17i64); pass false; }
+        drop next_picture(m);
+    }
+    drop list_clear(@m.damage);
+    if (clips != 0i64) {
+        int64:b = raw thing(m, clips, 3i64);
+        if (b < 0i64) { drop fault(m, 18i64); pass false; }
+        if ((m.things[b].bytes % 16i64 != 0i64) || (m.things[b].bytes > 256i64)) { drop fault(m, 19i64); }
+        // Its rectangles were kept when it was made
+        drop rect_in(m, m.things[b].a & 65535i64, m.things[b].a >> 32i64, m.things[b].b & 65535i64, m.things[b].b >> 32i64);
+    }
+    if (waits) { m.fb = fb; pass true; }
+    m.pending = fb;
+    m.pending_data = raw peek(a + 48i64, 8i64);
+    pass true;
+};
+
+func:crtc_call = bool(KmsMock->:m, int64:a) never fails {
+    if (!m.master || m.somebody) { pass false; }
+    int64:id = raw peek(a + 12i64, 4i64);
+    int64:fb = raw peek(a + 16i64, 4i64);
+    if (id != m.crtc) { drop fault(m, 20i64); }
+    if ((raw peek(a + 32i64, 4i64)) == 0i64) {
+        m.lit = 0i64;
+        m.fb = 0i64;
+        m.pending = 0i64;
+        pass true;
+    }
+    if ((raw peek(a + 8i64, 4i64)) != 1i64) { drop fault(m, 21i64); pass false; }
+    if ((raw peek(raw peek(a, 8i64), 4i64)) != 32i64) { drop fault(m, 22i64); }
+    if ((fb != BOOT_FB) && ((raw thing(m, fb, 2i64)) < 0i64)) { drop fault(m, 23i64); pass false; }
+    m.mode_width = raw peek(a + 40i64, 2i64);
+    m.mode_height = raw peek(a + 50i64, 2i64);
+    m.fb = fb;
+    m.lit = 1i64;
+    m.pending = 0i64;
+    pass true;
+};
+
+func:flip_call = bool(KmsMock->:m, int64:a) never fails {
+    if ((!m.master) || m.somebody || ((m.lacks & NO_FLIP) != 0i64)) { pass false; }
+    int64:fb = raw peek(a + 4i64, 4i64);
+    if (m.pending != 0i64) { drop fault(m, 24i64); pass false; }
+    if (((raw thing(m, fb, 2i64)) < 0i64) || ((raw peek(a, 4i64)) != m.crtc) || (m.lit == 0i64)) { drop fault(m, 25i64); pass false; }
+    if ((raw peek(a + 8i64, 4i64)) != 1i64) { drop fault(m, 26i64); }
+    m.pending = fb;
+    m.pending_data = raw peek(a + 16i64, 8i64);
+    pass true;
+};
+
+func:dirty_call = bool(KmsMock->:m, int64:a) never fails {
+    if ((m.lacks & NO_DIRTY) != 0i64) { pass false; }
+    int64:n = raw peek(a + 12i64, 4i64);
+    int64:p = raw peek(a + 16i64, 8i64);
+    if ((n > 16i64) || (n < 1i64)) { drop fault(m, 27i64); }
+    drop list_clear(@m.damage);
+    while (n > 0i64) decreases n {
+        drop rect_in(m, raw peek(p, 2i64), raw peek(p + 2i64, 2i64), raw peek(p + 4i64, 2i64), raw peek(p + 6i64, 2i64));
+        p = p + 8i64;
+        n = n - 1i64;
+    }
+    pass true;
+};
+
+func:remove_framebuffer = bool(KmsMock->:m, int64:a, bool:newer) never fails {
+    int64:fb = raw peek(a, 4i64);
+    if (newer && ((m.lacks & NO_CLOSEFB) != 0i64)) { pass false; }
+    if (!(raw take_thing(m, fb, 2i64))) { drop fault(m, 28i64); pass false; }
+    if ((!newer) && (m.fb == fb)) { m.lit = 0i64; m.fb = 0i64; }        // the older call turns the screen off
+    pass true;
+};
+
+func:does = bool(KmsMock->:m, int64:request, int64:a) never fails {
+    pick (request) {
+        (DRM_GET_CAP) {
+            int64:cap = raw peek(a, 8i64);
+            drop poke(a + 8i64, 8i64, is (cap == 1i64) : (is ((m.lacks & NO_DUMB) == 0i64) : 1i64 : 0i64) : (is ((cap == 16i64) && ((m.lacks & NO_MODIFIERS) == 0i64)) : 1i64 : 0i64));
+            pass true;
+        },
+        (DRM_SET_CLIENT_CAP) {
+            if ((raw peek(a, 8i64)) == 2i64) { pass (m.lacks & NO_PLANES) == 0i64; }
+            pass (m.lacks & NO_NEW_CALLS) == 0i64;
+        },
+        (DRM_SET_MASTER) { if ((m.lacks & LOGIND) != 0i64) { drop fault(m, 39i64); } if (m.somebody) { pass false; } m.master = true; pass true; },
+        (DRM_DROP_MASTER) { if (!m.master) { drop fault(m, 29i64); } m.master = false; pass true; },
+        (DRM_GETRESOURCES) {
+            int64[2]:crtcs = [CRTC_A, CRTC_B];
+            int64[3]:connectors = [31i64, 32i64, 33i64];
+            int64[2]:encoders = [51i64, 52i64];
+            drop hand_out(a + 8i64, a + 36i64, crtcs[0i64...2i64]);
+            drop hand_out(a + 16i64, a + 40i64, connectors[0i64...3i64]);
+            drop hand_out(a + 24i64, a + 44i64, encoders[0i64...2i64]);
+            pass true;
+        },
+        (DRM_GETCONNECTOR) { pass (raw connector_call(m, a)); },
+        (DRM_GETENCODER) {
+            int64:id = raw peek(a, 4i64);
+            if ((id != 51i64) && (id != 52i64)) { drop fault(m, 30i64); pass false; }
+            drop poke(a + 8i64, 4i64, is (id == 51i64) : CRTC_A : (is (m.lit == 1i64) : CRTC_B : 0i64));
+            drop poke(a + 12i64, 4i64, 3i64);
+            pass true;
+        },
+        (DRM_GETCRTC) {
+            drop poke(a + 16i64, 4i64, m.fb);
+            drop poke(a + 32i64, 4i64, m.lit);
+            drop poke(a + 40i64, 2i64, m.mode_width);
+            drop poke(a + 50i64, 2i64, m.mode_height);
+            pass true;
+        },
+        (DRM_GETPLANERESOURCES) {
+            int64[4]:planes = [61i64, 62i64, 63i64, 64i64];
+            drop hand_out(a, a + 8i64, planes[0i64...4i64]);
+            pass true;
+        },
+        (DRM_GETPLANE) {
+            int64:id = raw peek(a, 4i64);
+            int64[2]:formats = [FOURCC_XRGB8888, FOURCC_RGB565];
+            drop poke(a + 12i64, 4i64, is (id == 62i64) : 1i64 : (is (id == 63i64) : 2i64 : 3i64));
+            drop hand_out(a + 24i64, a + 20i64, formats[0i64...2i64]);
+            pass true;
+        },
+        (DRM_OBJ_GETPROPERTIES) { pass (raw props_call(m, a)); },
+        (DRM_GETPROPERTY) { pass (raw prop_call(m, a)); },
+        (DRM_GETPROPBLOB) { pass (raw blob_call(m, a)); },
+        (DRM_CREATE_DUMB) {
+            int64:h = raw peek(a, 4i64);
+            int64:w = raw peek(a + 4i64, 4i64);
+            int64:pitch = raw round_up((w * (raw peek(a + 8i64, 4i64)) / 8i64) + 4i64, 64i64);
+            int64:bytes = raw round_up(pitch * h, 4096i64);
+            if ((m.lacks & SHORT_BUFFERS) != 0i64) { bytes = pitch * (h - 1i64); }
+            drop poke(a + 16i64, 4i64, raw add_thing(m, 1i64, pitch, 0i64, 0i64, 0i64, bytes));
+            drop poke(a + 20i64, 4i64, pitch);
+            drop poke(a + 24i64, 8i64, bytes);
+            pass true;
+        },
+        (DRM_MAP_DUMB) { drop poke(a + 8i64, 8i64, (raw peek(a, 4i64)) << 12i64); pass (raw thing(m, raw peek(a, 4i64), 1i64)) >= 0i64; },
+        (DRM_DESTROY_DUMB) {
+            int64:id = raw peek(a, 4i64);
+            int64:i = 0i64;
+            while (i < m.things.count) decreases (m.things.count - i) { if ((m.things[i].kind == 2i64) && (m.things[i].c == id)) { drop fault(m, 31i64); } i = i + 1i64; }
+            if (!(raw take_thing(m, id, 1i64))) { drop fault(m, 32i64); pass false; }
+            pass true;
+        },
+        (DRM_ADDFB2) { pass (raw framebuffer_call(m, a)); },
+        (DRM_CLOSEFB) { pass (raw remove_framebuffer(m, a, true)); },
+        (DRM_RMFB) { pass (raw remove_framebuffer(m, a, false)); },
+        (DRM_CREATEPROPBLOB) {
+            int64:from = raw peek(a, 8i64);
+            int64:n = raw peek(a + 8i64, 4i64);
+            int64:x = 0i64;
+            int64:y = 0i64;
+            if (n == 68i64) { x = raw peek(from + 4i64, 2i64); y = raw peek(from + 14i64, 2i64); }
+            else { x = raw peek(from, 8i64); y = raw peek(from + 8i64, 8i64); }       // the first rectangle
+            drop poke(a + 12i64, 4i64, raw add_thing(m, 3i64, x, y, 0i64, 0i64, n));
+            pass true;
+        },
+        (DRM_DESTROYPROPBLOB) { if (!(raw take_thing(m, raw peek(a, 4i64), 3i64))) { drop fault(m, 33i64); pass false; } pass true; },
+        (DRM_ATOMIC) { pass (raw commit_call(m, a)); },
+        (DRM_SETCRTC) { pass (raw crtc_call(m, a)); },
+        (DRM_PAGE_FLIP) { pass (raw flip_call(m, a)); },
+        (DRM_DIRTYFB) { pass (raw dirty_call(m, a)); },
+        (DRM_PRIME_FD_TO_HANDLE) { if ((raw peek(a + 8i64, 4i64)) != 77i64) { pass false; } drop poke(a, 4i64, raw add_thing(m, 4i64, 0i64, 0i64, 0i64, 0i64, 0i64)); pass true; },
+        (DRM_GEM_CLOSE) { if (!(raw take_thing(m, raw peek(a, 4i64), 4i64))) { drop fault(m, 34i64); pass false; } pass true; },
+        (*) { drop fault(m, 35i64); pass false; }
+    }
+};
+
+func:gives_back = bool(int64:request) pure never fails {
+    pass ((request == DRM_DROP_MASTER) || (request == DRM_CLOSEFB) || (request == DRM_RMFB) || (request == DRM_DESTROYPROPBLOB) || (request == DRM_DESTROY_DUMB) || (request == DRM_GEM_CLOSE)
+          || (request == DRM_SETCRTC));
+};
+
+impl:KmsMock:KmsIo = {
+    func:ioctl = int64(KmsMock->:self, int64:request, int64:address) never fails {
+        drop list_push(@self.log, request);
+        if ((self.refuse_in > 0i64) && (!(raw gives_back(request)))) {
+            self.refuse_in = self.refuse_in - 1i64;
+            if (self.refuse_in == 0i64) { pass KMS_REFUSED; }
+        }
+        pass (is (raw does(self, request, address)) : 0i64 : KMS_REFUSED);
+    };
+    func:map = int64(KmsMock->:self, int64:offset, int64:bytes) never fails {
+        drop list_push(@self.log, 1i64);
+        if (self.refuse_in > 0i64) {
+            self.refuse_in = self.refuse_in - 1i64;
+            if (self.refuse_in == 0i64) { pass KMS_REFUSED; }
+        }
+        int64:i = raw thing(self, offset >> 12i64, 1i64);
+        if (i < 0i64) { drop fault(self, 36i64); pass KMS_REFUSED; }
+        if (bytes != self.things[i].bytes) { drop fault(self, 37i64); }
+        Desk:d = raw desk(bytes);
+        self.things[i].address = d.address;
+        self.mapped = self.mapped + 1i64;
+        pass d.address;
+    };
+    func:unmap = NIL(KmsMock->:self, int64:address, int64:bytes) never fails {
+        Desk:d = Desk{ address: address, bytes: bytes };
+        drop leave_desk(@d);
+        self.mapped = self.mapped - 1i64;
+        pass NIL;
+    };
+    func:events = int64(KmsMock->:self, int64:address, int64:bytes) never fails {
+        int64:n = 4i64 * self.events.count;
+        if (n > bytes) { drop fault(self, 38i64); pass 0i64; }
+        int64:i = 0i64;
+        while (i < self.events.count) decreases (self.events.count - i) { drop poke(address + (4i64 * i), 4i64, self.events[i]); i = i + 1i64; }
+        drop list_clear(@self.events);
+        pass n;
+    };
+    func:number = int64(KmsMock->:_~self) never fails { pass 5i64; };
+    func:hang_up = NIL(KmsMock->:_~self) never fails { pass NIL; };
+};
+
+// The next picture of the screen begins: what is waiting is shown, and the kernel says so, between events of other kinds.
+pub func:next_picture = NIL(KmsMock->:m) never fails {
+    // A vertical blank, one of a kind that nobody knows, and the flip
+    int64[8]:blank = [1i64, 32i64, 0i64, 0i64, 0i64, 0i64, 0i64, 42i64];
+    int64[4]:odd = [99i64, 16i64, 1i64, 2i64];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(@m.events, blank[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { drop list_push(@m.events, odd[i]); i = i + 1i64; }
+    if (m.pending == 0i64) { pass NIL; }
+    m.fb = m.pending;
+    m.pending = 0i64;
+    int64[8]:flip = [2i64, 32i64, m.pending_data & 4294967295i64, m.pending_data >> 32i64, 5i64, 6i64, 7i64, m.crtc];
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(@m.events, flip[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:count_calls = int64(KmsMock->:m, int64:request) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < m.log.count) decreases (m.log.count - i) { if (m.log[i] == request) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+
+#[derive(Copy)]
+pub struct:OnScreen = { int64:address; int64:pitch; int64:bytes_of_pixel; };           // an address of 0 when it shows nothing of the program
+
+pub func:on_screen = OnScreen(KmsMock->:m) never fails {
+    OnScreen:none = OnScreen{ address: 0i64, pitch: 0i64, bytes_of_pixel: 0i64 };
+    if (m.lit == 0i64) { pass none; }
+    int64:f = raw thing(m, m.fb, 2i64);
+    if (f < 0i64) { pass none; }
+    int64:b = raw thing(m, m.things[f].c, 1i64);
+    if (b < 0i64) { pass none; }
+    pass OnScreen{ address: m.things[b].address, pitch: m.things[f].address, bytes_of_pixel: is (m.things[f].bytes == FOURCC_RGB565) : 2i64 : 4i64 };
+};

@@ -1,0 +1,122 @@
+mod:kms_io;
+
+// The calls that screens need of the kernel, behind a trait, so that a test can be the kernel. A call takes a structure at an address, and most of these point to further ones: all of them are
+// on a desk, one piece of memory whose address is known as a number.
+
+pub trait:KmsIo = {
+    // What the kernel says, or KMS_REFUSED. It is asked again when a signal has come between
+    func:ioctl = int64(Self->:self, int64:request, int64:address) never fails;
+    func:map = int64(Self->:self, int64:offset, int64:bytes) never fails;           // the address, or KMS_REFUSED
+    func:unmap = NIL(Self->:self, int64:address, int64:bytes) never fails;
+    func:events = int64(Self->:self, int64:address, int64:bytes) never fails;       // how many bytes were read, 0 when there are none now, or KMS_REFUSED
+    func:number = int64(Self->:self) never fails;                                   // of its file, to wait for events
+    func:hang_up = NIL(Self->:self) never fails;
+};
+
+pub fixed int64:KMS_REFUSED = -1i64;
+
+// --- The kernel itself
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_CLOSE = 3i64;
+fixed int64:SYS_MMAP = 9i64;
+fixed int64:SYS_MUNMAP = 11i64;
+fixed int64:SYS_IOCTL = 16i64;
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_OPENAT = 257i64;
+fixed int64:CURRENT_FOLDER = -100i64;
+fixed int64:OPEN_FLAGS = 526338i64;         // O_RDWR | O_CLOEXEC | O_NONBLOCK
+fixed int64:F_GETFL = 3i64;
+fixed int64:F_SETFL = 4i64;
+fixed int64:NONBLOCK_FLAG = 2048i64;
+fixed int64:READ_AND_WRITE = 3i64;
+fixed int64:SHARED_MAP = 1i64;
+fixed int64:PRIVATE_AND_EMPTY = 34i64;      // MAP_PRIVATE | MAP_ANONYMOUS
+
+pub struct:SysKms = { int64:handle; bool:own; };        // -1 for none
+
+// `path` ends with a 0.
+pub func:sys_open = SysKms(uint8[]:path) never fails {
+    if (path.len < 2i64) { pass SysKms{ handle: -1i64, own: false }; }
+    if (path[path.len - 1i64] != 0u8) { pass SysKms{ handle: -1i64, own: false }; }
+    pass SysKms{ handle: sys(SYS_OPENAT, CURRENT_FOLDER, path.ptr, OPEN_FLAGS, 0i64) ?| -1i64, own: true };
+};
+
+// A file that somebody else has opened, as logind does, and closes again.
+pub func:sys_from = SysKms(int64:handle) never fails {
+    if (handle >= 0i64) {
+        int64:flags = sys(SYS_FCNTL, handle, F_GETFL, 0i64) ?| -1i64;
+        if (flags >= 0i64) { discard(sys(SYS_FCNTL, handle, F_SETFL, flags | NONBLOCK_FLAG) ?| 0i64); }
+    }
+    pass SysKms{ handle: handle, own: false };
+};
+
+fixed int64:MOST_TRIES = 1000i64;
+
+impl:SysKms:KmsIo = {
+    func:ioctl = int64(SysKms->:self, int64:request, int64:address) never fails {
+        int64:i = 0i64;
+        while (i < MOST_TRIES) decreases (MOST_TRIES - i) {
+            Result<int64>:r = sys(SYS_IOCTL, self.handle, request, address);
+            if (!r.is_error) { pass r.value; }
+            if ((r.err != Interrupted) && (r.err != WouldBlock)) { pass KMS_REFUSED; }
+            i = i + 1i64;
+        }
+        pass KMS_REFUSED;
+    };
+    func:map = int64(SysKms->:self, int64:offset, int64:bytes) never fails { pass sys(SYS_MMAP, 0i64, bytes, READ_AND_WRITE, SHARED_MAP, self.handle, offset) ?| KMS_REFUSED; };
+    func:unmap = NIL(SysKms->:_~self, int64:address, int64:bytes) never fails { discard(sys(SYS_MUNMAP, address, bytes) ?| 0i64); pass NIL; };
+    func:events = int64(SysKms->:self, int64:address, int64:bytes) never fails {
+        Result<int64>:r = sys(SYS_READ, self.handle, address, bytes);
+        if (!r.is_error) { pass r.value; }
+        pass (is ((r.err == WouldBlock) || (r.err == Interrupted)) : 0i64 : KMS_REFUSED);
+    };
+    func:number = int64(SysKms->:self) never fails { pass self.handle; };
+    func:hang_up = NIL(SysKms->:self) never fails {
+        if (self.own && (self.handle >= 0i64)) { discard(sys(SYS_CLOSE, self.handle) ?| 0i64); }
+        self.handle = -1i64;
+        pass NIL;
+    };
+};
+
+// --- The desk
+
+pub struct:Desk = { int64:address; int64:bytes; };          // without any when there was no memory for it
+
+pub func:desk = Desk(int64:bytes) never fails {
+    int64:a = sys(SYS_MMAP, 0i64, bytes, READ_AND_WRITE, PRIVATE_AND_EMPTY, -1i64, 0i64) ?| 0i64;
+    pass Desk{ address: a, bytes: is (a == 0i64) : 0i64 : bytes };
+};
+
+pub func:leave_desk = NIL(Desk->:d) never fails {
+    if (d.bytes > 0i64) { discard(sys(SYS_MUNMAP, d.address, d.bytes) ?| 0i64); }
+    d.bytes = 0i64;
+    d.address = 0i64;
+    pass NIL;
+};
+
+// Little-endian numbers of 1 to 8 bytes. Nothing outside of the desk is touched: what would be there reads as 0.
+pub func:put_word = NIL(Desk->:d, int64:at, int64:size, int64:value) never fails {
+    if ((at < 0i64) || (size < 1i64) || (size > 8i64) || (at > d.bytes - size)) { pass NIL; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(d.address), d.bytes);
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { b[at + i] = ((value >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:word = int64(Desk->:d, int64:at, int64:size) never fails {
+    if ((at < 0i64) || (size < 1i64) || (size > 8i64) || (at > d.bytes - size)) { pass 0i64; }
+    fixed uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(d.address), d.bytes);
+    uint64:v = 0u64;
+    int64:i = size;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8u64) | (b[at + i] => uint64); }
+    pass (v =>! int64);
+};
+
+pub func:wipe = NIL(Desk->:d, int64:at, int64:size) never fails {
+    if ((at < 0i64) || (size < 0i64) || (at > d.bytes - size)) { pass NIL; }
+    uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(d.address), d.bytes);
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { b[at + i] = 0u8; i = i + 1i64; }
+    pass NIL;
+};

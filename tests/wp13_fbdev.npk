@@ -1,0 +1,174 @@
+mod:wp13_fbdev;
+
+use "../src/backends/kernel_abi.npk".{FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FBIOGET_FSCREENINFO, FBIOPAN_DISPLAY, FBIO_WAITFORVSYNC, KDSETMODE, KDGETMODE};
+use "../src/backends/kms_io.npk".*;
+use "../src/backends/linux_fbdev.npk".*;
+use "../src/contracts/fb_target.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./batch.npk".*;
+use "./player.npk".*;
+use "./words.npk".*;
+
+// A frame buffer of the old kind, or the terminal that belongs to it. Its two structures are given by the test.
+struct:FbMock = {
+    bool:terminal;
+    int64:mode;                     // of the terminal
+    List<uint8>:about;              // 160 bytes of the mode, and 80 of the device
+    int64:lacks;                    // 1 the screen can't move, 2 no waiting, 4 no memory can be mapped, 8 the first question is refused, 16 the second one, 32 it says it is graphics already
+    int64:address;
+    int64:bytes;
+    int64:row;                      // where the screen begins
+    int64:pans; int64:waits; int64:puts; int64:odd;
+    bool:open;
+};
+
+func:word_in = int64(fixed uint8[]:b, int64:at) never fails {
+    pass (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64);
+};
+
+impl:FbMock:KmsIo = {
+    func:ioctl = int64(FbMock->:self, int64:request, int64:address) never fails {
+        int64:i = 0i64;
+        if (self.terminal) {
+            pick (request) {
+                (KDGETMODE) { uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), 4i64); b[0i64] = self.mode =>! uint8; pass 0i64; },
+                (KDSETMODE) { if ((address != 0i64) && (address != 1i64)) { self.odd = self.odd + 1i64; } self.mode = address; self.puts = self.puts + 1i64; pass 0i64; },
+                (*) { self.odd = self.odd + 1i64; pass KMS_REFUSED; }
+            }
+        }
+        pick (request) {
+            (FBIOGET_VSCREENINFO) {
+                if ((self.lacks & 8i64) != 0i64) { pass KMS_REFUSED; }
+                uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), 160i64);
+                while (i < 160i64) decreases (160i64 - i) { b[i] = self.about[i]; i = i + 1i64; }
+                pass 0i64;
+            },
+            (FBIOGET_FSCREENINFO) {
+                if ((self.lacks & 16i64) != 0i64) { pass KMS_REFUSED; }
+                uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), 80i64);
+                while (i < 80i64) decreases (80i64 - i) { b[i] = self.about[160i64 + i]; i = i + 1i64; }
+                pass 0i64;
+            },
+            (FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO) {
+                if ((request == FBIOPAN_DISPLAY) && ((self.lacks & 1i64) != 0i64)) { pass KMS_REFUSED; }
+                fixed uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(address), 160i64);
+                // Nothing but the place of the screen may be another one
+                while (i < 160i64) decreases (160i64 - i) {
+                    if ((b[i] != self.about[i]) && ((i < 20i64) || (i > 23i64))) { self.odd = self.odd + 1i64; }
+                    i = i + 1i64;
+                }
+                self.row = (b[20i64] => int64) | ((b[21i64] => int64) << 8i64);
+                if (request == FBIOPAN_DISPLAY) { self.pans = self.pans + 1i64; } else { self.puts = self.puts + 1i64; }
+                pass 0i64;
+            },
+            (FBIO_WAITFORVSYNC) { self.waits = self.waits + 1i64; pass (is ((self.lacks & 2i64) != 0i64) : KMS_REFUSED : 0i64); },
+            (*) { self.odd = self.odd + 1i64; pass KMS_REFUSED; }
+        }
+    };
+    func:map = int64(FbMock->:self, int64:offset, int64:bytes) never fails {
+        if (((self.lacks & 4i64) != 0i64) || (offset != 0i64)) { pass KMS_REFUSED; }
+        Desk:d = raw desk(bytes);
+        self.address = d.address;
+        self.bytes = bytes;
+        uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>(d.address), bytes);
+        int64:i = 0i64;
+        while (i < bytes) decreases (bytes - i) { b[i] = 170u8; i = i + 1i64; }
+        pass d.address;
+    };
+    func:unmap = NIL(FbMock->:self, int64:address, int64:bytes) never fails {
+        if ((address != self.address) || (bytes != self.bytes)) { self.odd = self.odd + 1i64; }
+        Desk:d = Desk{ address: address, bytes: bytes };
+        drop leave_desk(@d);
+        self.address = 0i64;
+        pass NIL;
+    };
+    func:events = int64(FbMock->:_~self, int64:_~address, int64:_~bytes) never fails { pass KMS_REFUSED; };
+    func:number = int64(FbMock->:self) never fails { pass (is (self.open) : 3i64 : -1i64); };
+    func:hang_up = NIL(FbMock->:self) never fails { self.open = false; pass NIL; };
+};
+
+func:number_of_fault = int64(FbdevFault:f) pure never fails {
+    pick (f) { (FbdevFault.None) { pass 0i64; }, (FbdevFault.NoDevice) { pass 1i64; }, (FbdevFault.NoPixels) { pass 2i64; }, (FbdevFault.NoMemory) { pass 3i64; } }
+};
+
+impl:FbdevTarget<FbMock>:Watched = {
+    // All of its memory
+    func:picture = NIL(FbdevTarget<FbMock>->:self, Out->:o) never fails {
+        if (self.io.address == 0i64) { pass NIL; }
+        drop put_text(o, #wild_slice<uint8>(#wild_ptr<uint8>(self.io.address), self.io.bytes));
+        pass NIL;
+    };
+    func:resize = bool(FbdevTarget<FbMock>->:_~self, int64:_~width, int64:_~height) never fails { pass false; };
+    func:tell = int64(FbdevTarget<FbMock>->:self, int64:what, int64:_~a, int64:_~b) never fails {
+        pick (what) {
+            (1i64) { pass self.io.row; },
+            (2i64) { pass (raw number_of_fault(self.fault)); },
+            (3i64) { pass self.console.mode; },
+            (4i64) { drop fb_fbdev_close(self); pass 0i64; },
+            (5i64) { pass self.io.odd + self.console.odd; },
+            (6i64) { pass self.io.pans; },
+            (7i64) { pass self.io.waits; },
+            (8i64) { pass is (self.io.open || self.console.open || (self.io.address != 0i64)) : 1i64 : 0i64; },
+            (9i64) { pass (is (self.two) : 1i64 : 0i64); },
+            (*)    { drop fb_fbdev_forget(self); pass 0i64; }
+        }
+    };
+};
+
+// The case: what the device lacks, the mode of the terminal (-1 for none), whether the frame is kept; the two structures of the device, and a script. Or 1 at n[5]: the calls of the system
+// itself, for things that are no screens.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        if (c.n[5i64] == 1i64) {
+            uint8[10]:nothing = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
+            FbdevTarget<SysKms>:t = raw fb_open_fbdev(nothing[0i64...10i64], nothing[0i64...10i64]);
+            FbdevTarget<SysKms>:u = raw fb_open_fbdev(nothing[0i64...9i64], nothing[0i64...0i64]);
+            drop answer(raw number_of_fault(t.fault), raw number_of_fault(u.fault), t.io.handle, u.io.handle, b[0i64...0i64]);
+        } else {
+            FbMock:m = FbMock{ terminal: false, mode: 0i64, about: raw list_init::<uint8>(240i64), lacks: c.n[0i64], address: 0i64, bytes: 0i64, row: 0i64, pans: 0i64, waits: 0i64, puts: 0i64, odd: 0i64,
+                               open: true };
+            FbMock:q = FbMock{ terminal: true, mode: c.n[1i64], about: raw list_init::<uint8>(1i64), lacks: 0i64, address: 0i64, bytes: 0i64, row: 0i64, pans: 0i64, waits: 0i64, puts: 0i64, odd: 0i64,
+                               open: c.n[1i64] >= 0i64 };
+            int64:i = 0i64;
+            while (i < 240i64) decreases (240i64 - i) { drop list_push(@m.about, b[c.from + i]); i = i + 1i64; }
+            m.row = raw word_in(m.about[0i64...m.about.count], 20i64);
+            FbdevTarget<FbMock>:t = raw fb_open_fbdev_on(move(m), move(q));
+            drop play(@t, c.n[2i64] != 0i64, b[0i64...c.to], c.from + 240i64, @o);
+            drop fb_fbdev_close(@t);
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

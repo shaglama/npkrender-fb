@@ -1,0 +1,226 @@
+mod:kernel_abi;
+
+// The kernel's numbers for screens, on 64-bit Linux: what is asked with each request, the sizes of the structures, and where their fields are. <drm/drm.h>, <drm/drm_mode.h>, <linux/fb.h> and
+// <linux/kd.h> have the full story. tests/wp14_screens.py compares all of this with them.
+
+// --- Requests
+
+pub fixed int64:DRM_GEM_CLOSE = 1074291721i64;
+pub fixed int64:DRM_GET_CAP = 3222299660i64;
+pub fixed int64:DRM_SET_CLIENT_CAP = 1074816013i64;
+pub fixed int64:DRM_SET_MASTER = 25630i64;
+pub fixed int64:DRM_DROP_MASTER = 25631i64;
+pub fixed int64:DRM_PRIME_FD_TO_HANDLE = 3222037550i64;
+pub fixed int64:DRM_GETRESOURCES = 3225445536i64;
+pub fixed int64:DRM_GETCRTC = 3228066977i64;
+pub fixed int64:DRM_SETCRTC = 3228066978i64;
+pub fixed int64:DRM_GETENCODER = 3222561958i64;
+pub fixed int64:DRM_GETCONNECTOR = 3226494119i64;
+pub fixed int64:DRM_GETPROPERTY = 3225445546i64;
+pub fixed int64:DRM_GETPROPBLOB = 3222299820i64;
+pub fixed int64:DRM_RMFB = 3221513391i64;
+pub fixed int64:DRM_PAGE_FLIP = 3222824112i64;
+pub fixed int64:DRM_DIRTYFB = 3222824113i64;
+pub fixed int64:DRM_CREATE_DUMB = 3223348402i64;
+pub fixed int64:DRM_MAP_DUMB = 3222299827i64;
+pub fixed int64:DRM_DESTROY_DUMB = 3221513396i64;
+pub fixed int64:DRM_GETPLANERESOURCES = 3222299829i64;
+pub fixed int64:DRM_GETPLANE = 3223348406i64;
+pub fixed int64:DRM_ADDFB2 = 3228067000i64;
+pub fixed int64:DRM_OBJ_GETPROPERTIES = 3223348409i64;
+pub fixed int64:DRM_ATOMIC = 3224921276i64;
+pub fixed int64:DRM_CREATEPROPBLOB = 3222299837i64;
+pub fixed int64:DRM_DESTROYPROPBLOB = 3221513406i64;
+pub fixed int64:DRM_CLOSEFB = 3221775568i64;
+pub fixed int64:FBIOGET_VSCREENINFO = 17920i64;
+pub fixed int64:FBIOPUT_VSCREENINFO = 17921i64;
+pub fixed int64:FBIOGET_FSCREENINFO = 17922i64;
+pub fixed int64:FBIOPAN_DISPLAY = 17926i64;
+pub fixed int64:FBIO_WAITFORVSYNC = 1074021920i64;
+pub fixed int64:KDSETMODE = 19258i64;
+pub fixed int64:KDGETMODE = 19259i64;
+
+// --- Structures
+
+// drm_mode_card_res
+pub fixed int64:RES_BYTES = 64i64;
+pub fixed int64:RES_CRTCS = 8i64;
+pub fixed int64:RES_CONNECTORS = 16i64;
+pub fixed int64:RES_ENCODERS = 24i64;
+pub fixed int64:RES_CRTC_COUNT = 36i64;
+pub fixed int64:RES_CONNECTOR_COUNT = 40i64;
+pub fixed int64:RES_ENCODER_COUNT = 44i64;
+
+// drm_mode_get_connector
+pub fixed int64:CON_BYTES = 80i64;
+pub fixed int64:CON_ENCODERS = 0i64;
+pub fixed int64:CON_MODES = 8i64;
+pub fixed int64:CON_PROPS = 16i64;
+pub fixed int64:CON_VALUES = 24i64;
+pub fixed int64:CON_MODE_COUNT = 32i64;
+pub fixed int64:CON_PROP_COUNT = 36i64;
+pub fixed int64:CON_ENCODER_COUNT = 40i64;
+pub fixed int64:CON_ENCODER = 44i64;
+pub fixed int64:CON_ID = 48i64;
+pub fixed int64:CON_STATE = 60i64;
+pub fixed int64:CON_MM_WIDTH = 64i64;
+pub fixed int64:CON_MM_HEIGHT = 68i64;
+
+// drm_mode_modeinfo
+pub fixed int64:MODE_BYTES = 68i64;
+pub fixed int64:MODE_WIDTH = 4i64;
+pub fixed int64:MODE_HEIGHT = 14i64;
+pub fixed int64:MODE_REFRESH = 24i64;
+pub fixed int64:MODE_TYPE = 32i64;
+
+// drm_mode_get_encoder
+pub fixed int64:ENC_BYTES = 20i64;
+pub fixed int64:ENC_ID = 0i64;
+pub fixed int64:ENC_CRTC = 8i64;
+pub fixed int64:ENC_CRTCS = 12i64;
+
+// drm_mode_crtc
+pub fixed int64:CRTC_BYTES = 104i64;
+pub fixed int64:CRTC_CONNECTORS = 0i64;
+pub fixed int64:CRTC_CONNECTOR_COUNT = 8i64;
+pub fixed int64:CRTC_ID = 12i64;
+pub fixed int64:CRTC_FB = 16i64;
+pub fixed int64:CRTC_VALID = 32i64;
+pub fixed int64:CRTC_MODE = 36i64;
+
+// drm_mode_get_plane_res
+pub fixed int64:PLANES_BYTES = 16i64;
+pub fixed int64:PLANES_IDS = 0i64;
+pub fixed int64:PLANES_COUNT = 8i64;
+
+// drm_mode_get_plane
+pub fixed int64:PLANE_BYTES = 32i64;
+pub fixed int64:PLANE_ID = 0i64;
+pub fixed int64:PLANE_CRTCS = 12i64;
+pub fixed int64:PLANE_FORMAT_COUNT = 20i64;
+pub fixed int64:PLANE_FORMATS = 24i64;
+
+// drm_mode_obj_get_properties
+pub fixed int64:OBJ_BYTES = 32i64;
+pub fixed int64:OBJ_PROPS = 0i64;
+pub fixed int64:OBJ_VALUES = 8i64;
+pub fixed int64:OBJ_COUNT = 16i64;
+pub fixed int64:OBJ_ID = 20i64;
+pub fixed int64:OBJ_TYPE = 24i64;
+
+// drm_mode_get_property
+pub fixed int64:PROP_BYTES = 64i64;
+pub fixed int64:PROP_ID = 16i64;
+pub fixed int64:PROP_NAME = 24i64;
+
+// drm_mode_get_blob
+pub fixed int64:BLOB_BYTES = 16i64;
+pub fixed int64:BLOB_ID = 0i64;
+pub fixed int64:BLOB_LENGTH = 4i64;
+pub fixed int64:BLOB_DATA = 8i64;
+
+// drm_mode_create_blob
+pub fixed int64:NEWBLOB_BYTES = 16i64;
+pub fixed int64:NEWBLOB_DATA = 0i64;
+pub fixed int64:NEWBLOB_LENGTH = 8i64;
+pub fixed int64:NEWBLOB_ID = 12i64;
+
+// drm_mode_fb_cmd2
+pub fixed int64:FB_BYTES = 104i64;
+pub fixed int64:FB_ID = 0i64;
+pub fixed int64:FB_WIDTH = 4i64;
+pub fixed int64:FB_HEIGHT = 8i64;
+pub fixed int64:FB_FORMAT = 12i64;
+pub fixed int64:FB_FLAGS = 16i64;
+pub fixed int64:FB_HANDLES = 20i64;
+pub fixed int64:FB_PITCHES = 36i64;
+pub fixed int64:FB_OFFSETS = 52i64;
+pub fixed int64:FB_MODIFIERS = 72i64;
+
+// drm_mode_create_dumb
+pub fixed int64:DUMB_BYTES = 32i64;
+pub fixed int64:DUMB_HEIGHT = 0i64;
+pub fixed int64:DUMB_WIDTH = 4i64;
+pub fixed int64:DUMB_BITS = 8i64;
+pub fixed int64:DUMB_HANDLE = 16i64;
+pub fixed int64:DUMB_PITCH = 20i64;
+pub fixed int64:DUMB_SIZE = 24i64;
+
+// drm_mode_map_dumb
+pub fixed int64:MAPDUMB_BYTES = 16i64;
+pub fixed int64:MAPDUMB_HANDLE = 0i64;
+pub fixed int64:MAPDUMB_OFFSET = 8i64;
+
+// drm_mode_crtc_page_flip
+pub fixed int64:FLIP_BYTES = 24i64;
+pub fixed int64:FLIP_CRTC = 0i64;
+pub fixed int64:FLIP_FB = 4i64;
+pub fixed int64:FLIP_FLAGS = 8i64;
+pub fixed int64:FLIP_DATA = 16i64;
+
+// drm_mode_fb_dirty_cmd
+pub fixed int64:DIRTY_BYTES = 24i64;
+pub fixed int64:DIRTY_FB = 0i64;
+pub fixed int64:DIRTY_COUNT = 12i64;
+pub fixed int64:DIRTY_CLIPS = 16i64;
+
+// drm_mode_atomic
+pub fixed int64:ATOMIC_BYTES = 56i64;
+pub fixed int64:ATOMIC_FLAGS = 0i64;
+pub fixed int64:ATOMIC_OBJECT_COUNT = 4i64;
+pub fixed int64:ATOMIC_OBJECTS = 8i64;
+pub fixed int64:ATOMIC_COUNTS = 16i64;
+pub fixed int64:ATOMIC_PROPS = 24i64;
+pub fixed int64:ATOMIC_VALUES = 32i64;
+pub fixed int64:ATOMIC_DATA = 48i64;
+
+// drm_prime_handle
+pub fixed int64:PRIME_BYTES = 12i64;
+pub fixed int64:PRIME_HANDLE = 0i64;
+pub fixed int64:PRIME_FILE = 8i64;
+
+// drm_get_cap
+pub fixed int64:CAP_BYTES = 16i64;
+pub fixed int64:CAP_NAME = 0i64;
+pub fixed int64:CAP_VALUE = 8i64;
+
+// drm_event_vblank
+pub fixed int64:EVENT_BYTES = 32i64;
+pub fixed int64:EVENT_TYPE = 0i64;
+pub fixed int64:EVENT_LENGTH = 4i64;
+pub fixed int64:EVENT_DATA = 8i64;
+
+// drm_format_modifier_blob
+pub fixed int64:INFORMATS_BYTES = 24i64;
+pub fixed int64:INFORMATS_COUNT = 8i64;
+pub fixed int64:INFORMATS_AT = 12i64;
+pub fixed int64:INFORMATS_MODIFIER_COUNT = 16i64;
+pub fixed int64:INFORMATS_MODIFIERS_AT = 20i64;
+
+// drm_format_modifier
+pub fixed int64:MODIFIER_BYTES = 24i64;
+pub fixed int64:MODIFIER_FORMATS = 0i64;
+pub fixed int64:MODIFIER_FIRST = 8i64;
+pub fixed int64:MODIFIER_VALUE = 16i64;
+
+// fb_var_screeninfo
+pub fixed int64:VAR_BYTES = 160i64;
+pub fixed int64:VAR_WIDTH = 0i64;
+pub fixed int64:VAR_HEIGHT = 4i64;
+pub fixed int64:VAR_ALL_HEIGHT = 12i64;
+pub fixed int64:VAR_X = 16i64;
+pub fixed int64:VAR_Y = 20i64;
+pub fixed int64:VAR_BITS = 24i64;
+pub fixed int64:VAR_GREY = 28i64;
+pub fixed int64:VAR_RED = 32i64;
+pub fixed int64:VAR_GREEN = 44i64;
+pub fixed int64:VAR_BLUE = 56i64;
+pub fixed int64:VAR_ALPHA = 68i64;
+pub fixed int64:VAR_ACTIVATE = 84i64;
+
+// fb_fix_screeninfo
+pub fixed int64:FIX_BYTES = 80i64;
+pub fixed int64:FIX_SIZE = 24i64;
+pub fixed int64:FIX_TYPE = 28i64;
+pub fixed int64:FIX_VISUAL = 36i64;
+pub fixed int64:FIX_PITCH = 48i64;

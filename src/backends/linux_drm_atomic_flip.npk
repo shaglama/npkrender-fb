@@ -1,0 +1,295 @@
+mod:linux_drm_atomic_flip;
+
+// How a finished buffer gets onto the screen: a first commit that sets everything, then flips between two pictures of the screen, one at a time, by the new calls or the old ones. A flip is
+// over when the kernel has written so into the device's file.
+use "../contracts/fb_target.npk".*;
+use "../contracts/pixel_scanout.npk".*;
+use "../contracts/primitives_fb.npk".*;
+use "../damage/dirty_region.npk".*;
+use "../kernels/scanout_convert.npk".*;
+use "./kernel_abi.npk".*;
+use "./kms_io.npk".*;
+use "./linux_drm_kms.npk".*;
+
+fixed int64:PAGE_FLIP_EVENT = 1i64;
+fixed int64:TEST_ONLY = 256i64;
+fixed int64:NONBLOCKING = 512i64;
+fixed int64:ALLOW_MODESET = 1024i64;
+fixed int64:FLIP_COMPLETE = 2i64;
+fixed int64:EVENT_HEAD = 8i64;
+
+// The lists of a commit, on the desk: 4 objects and 16 properties at most.
+fixed int64:LIST_COUNTS = 16i64;
+fixed int64:LIST_PROPS = 32i64;
+fixed int64:LIST_VALUES = 128i64;
+
+#[derive(Copy)]
+struct:Commit = { int64:objects; int64:props; };
+
+func:add_object<T: KmsIo> = Commit(DrmKmsTarget<T>->:t, Commit:c, int64:object) never fails {
+    drop set4(t, AT_LISTS + (4i64 * c.objects), object);
+    drop set4(t, AT_LISTS + LIST_COUNTS + (4i64 * c.objects), 0i64);
+    pass Commit{ objects: c.objects + 1i64, props: c.props };
+};
+
+// A property of the last object.
+func:add_prop<T: KmsIo> = Commit(DrmKmsTarget<T>->:t, Commit:c, int64:prop, int64:value) never fails {
+    int64:at = AT_LISTS + LIST_COUNTS + (4i64 * (c.objects - 1i64));
+    drop set4(t, at, (raw get4(t, at)) + 1i64);
+    drop set4(t, AT_LISTS + LIST_PROPS + (4i64 * c.props), prop);
+    drop set8(t, AT_LISTS + LIST_VALUES + (8i64 * c.props), value);
+    pass Commit{ objects: c.objects, props: c.props + 1i64 };
+};
+
+func:send<T: KmsIo> = bool(DrmKmsTarget<T>->:t, Commit:c, int64:flags) never fails {
+    drop begin(t, ATOMIC_BYTES);
+    drop set4(t, ARG + ATOMIC_FLAGS, flags);
+    drop set4(t, ARG + ATOMIC_OBJECT_COUNT, c.objects);
+    drop set8(t, ARG + ATOMIC_OBJECTS, raw place(t, AT_LISTS));
+    drop set8(t, ARG + ATOMIC_COUNTS, raw place(t, AT_LISTS + LIST_COUNTS));
+    drop set8(t, ARG + ATOMIC_PROPS, raw place(t, AT_LISTS + LIST_PROPS));
+    drop set8(t, ARG + ATOMIC_VALUES, raw place(t, AT_LISTS + LIST_VALUES));
+    drop set8(t, ARG + ATOMIC_DATA, t.serial);
+    pass (raw ask(t, DRM_ATOMIC));
+};
+
+// The first picture by the new calls: the mode, and the plane over all of the screen.
+func:set_atomic<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:fb) never fails {
+    KmsProps:p = t.props;
+    Commit:c = Commit{ objects: 0i64, props: 0i64 };
+    c = raw add_object(t, c, t.connector);
+    c = raw add_prop(t, c, p.connector_crtc, t.crtc);
+    c = raw add_object(t, c, t.crtc);
+    c = raw add_prop(t, c, p.crtc_mode, t.mode_blob);
+    c = raw add_prop(t, c, p.crtc_active, 1i64);
+    c = raw add_object(t, c, t.plane);
+    c = raw add_prop(t, c, p.fb, fb);
+    c = raw add_prop(t, c, p.crtc, t.crtc);
+    c = raw add_prop(t, c, p.src_x, 0i64);
+    c = raw add_prop(t, c, p.src_y, 0i64);
+    c = raw add_prop(t, c, p.src_w, t.width << 16i64);
+    c = raw add_prop(t, c, p.src_h, t.height << 16i64);
+    c = raw add_prop(t, c, p.crtc_x, 0i64);
+    c = raw add_prop(t, c, p.crtc_y, 0i64);
+    c = raw add_prop(t, c, p.crtc_w, t.width);
+    c = raw add_prop(t, c, p.crtc_h, t.height);
+    if (!(raw send(t, c, TEST_ONLY | ALLOW_MODESET))) { pass false; }
+    pass (raw send(t, c, ALLOW_MODESET));
+};
+
+func:set_legacy<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:fb) never fails {
+    drop begin(t, CRTC_BYTES);
+    drop set8(t, ARG + CRTC_CONNECTORS, raw place(t, AT_CONNECTOR));
+    drop set4(t, ARG + CRTC_CONNECTOR_COUNT, 1i64);
+    drop set4(t, ARG + CRTC_ID, t.crtc);
+    drop set4(t, ARG + CRTC_FB, fb);
+    drop set4(t, ARG + CRTC_VALID, 1i64);
+    int64:i = 0i64;
+    while (i < MODE_BYTES) decreases (MODE_BYTES - i) { drop put_word(@t.desk, ARG + CRTC_MODE + i, 1i64, raw word(@t.desk, AT_MODE + i, 1i64)); i = i + 1i64; }
+    pass (raw ask(t, DRM_SETCRTC));
+};
+
+// What has changed, as four numbers of `size` bytes for each rectangle. How many there are.
+func:write_clips<T: KmsIo> = int64(DrmKmsTarget<T>->:t, DirtyRegion->:changed, int64:size) never fails {
+    int64:i = 0i64;
+    while ((i < changed.count) && (i < MOST_RECTS)) decreases (MOST_RECTS - i) {
+        RectPx:r = raw common_pixels(changed.rects[i], RectPx{ x0: 0i64, y0: 0i64, x1: t.width, y1: t.height });
+        int64:at = AT_CLIPS + (4i64 * size * i);
+        drop put_word(@t.desk, at, size, r.x0);
+        drop put_word(@t.desk, at + size, size, r.y0);
+        drop put_word(@t.desk, at + (2i64 * size), size, r.x1);
+        drop put_word(@t.desk, at + (3i64 * size), size, r.y1);
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+// The next picture by the new calls: only what differs.
+func:flip_atomic<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:fb, DirtyRegion->:changed) never fails {
+    Commit:c = Commit{ objects: 0i64, props: 0i64 };
+    int64:clips = 0i64;
+    if ((t.props.damage != 0i64) && (changed.count > 0i64)) { clips = raw make_blob(t, AT_CLIPS, 16i64 * (raw write_clips(t, changed, 4i64))); }
+    c = raw add_object(t, c, t.plane);
+    c = raw add_prop(t, c, t.props.fb, fb);
+    if (t.props.damage != 0i64) { c = raw add_prop(t, c, t.props.damage, clips); }
+    bool:good = raw send(t, c, NONBLOCKING | PAGE_FLIP_EVENT);
+    drop leave_blob(t, clips);          // the commit has its own hold on it
+    pass good;
+};
+
+// Tells drivers that copy the picture to somewhere else which parts of it are new. The others refuse once.
+func:tell_dirty<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:fb, DirtyRegion->:changed) never fails {
+    if ((!t.can_dirty) || (changed.count == 0i64)) { pass NIL; }
+    int64:n = raw write_clips(t, changed, 2i64);
+    drop begin(t, DIRTY_BYTES);
+    drop set4(t, ARG + DIRTY_FB, fb);
+    drop set4(t, ARG + DIRTY_COUNT, n);
+    drop set8(t, ARG + DIRTY_CLIPS, raw place(t, AT_CLIPS));
+    if (!(raw ask(t, DRM_DIRTYFB))) { t.can_dirty = false; }
+    pass NIL;
+};
+
+func:flip_legacy<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:fb) never fails {
+    drop begin(t, FLIP_BYTES);
+    drop set4(t, ARG + FLIP_CRTC, t.crtc);
+    drop set4(t, ARG + FLIP_FB, fb);
+    drop set4(t, ARG + FLIP_FLAGS, PAGE_FLIP_EVENT);
+    drop set8(t, ARG + FLIP_DATA, t.serial);
+    pass (raw ask(t, DRM_PAGE_FLIP));
+};
+
+// Shows a framebuffer. What the kernel refuses is refused because the screen belongs to somebody else now, or is gone: the next one sets everything again.
+func:commit<T: KmsIo> = FrameOutcome(DrmKmsTarget<T>->:t, int64:fb, DirtyRegion->:changed) never fails {
+    if (t.paused) { pass FrameOutcome.Paused; }
+    if (!t.connected) { pass FrameOutcome.Disconnected; }
+    if (t.pending != 0i64) { pass FrameOutcome.FlipPending; }
+    t.serial = t.serial + 1i64;
+    if (t.fresh) {
+        bool:good = false;
+        if (t.modern) { good = raw set_atomic(t, fb); }
+        if (!good) {
+            good = raw set_legacy(t, fb);
+            // The old calls can do it, and the new ones can't: they won't later
+            if (good) {
+                t.modern = false;
+                drop tell_dirty(t, fb, changed);
+            }
+        }
+        if (!good) { pass FrameOutcome.Paused; }
+        t.showed = true;
+        t.fresh = false;
+        t.front = fb;
+        pass FrameOutcome.Presented;
+    }
+    bool:flipped = is (t.modern) : raw flip_atomic(t, fb, changed) : raw flip_legacy(t, fb);
+    if (flipped) {
+        t.pending = fb;
+        if (!t.modern) { drop tell_dirty(t, fb, changed); }
+        pass FrameOutcome.Presented;
+    }
+    t.fresh = true;
+    if (!t.modern) {
+        // Cards that can't wait for the right moment show it at once
+        if (raw set_legacy(t, fb)) {
+            drop tell_dirty(t, fb, changed);
+            t.fresh = false;
+            t.front = fb;
+            pass FrameOutcome.Presented;
+        }
+    }
+    pass FrameOutcome.Paused;
+};
+
+func:write_rows = NIL(DumbBuffer:b, ScanoutDesc:d, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+    if (b.bytes < 1i64) { pass NIL; }
+    uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(b.address), b.bytes);
+    discard(raw flush_tile_to_scanout(pixels, stride, width, height, d, x, y, memory));
+    pass NIL;
+};
+
+impl:<T: KmsIo>:DrmKmsTarget<T>:FbTarget = {
+    func:size = TargetSize(DrmKmsTarget<T>->:self) never fails { pass TargetSize{ width: self.width, height: self.height, pixel_bytes: (raw layout_of(self.format)).bytes }; };
+    func:lease = FbLease(DrmKmsTarget<T>->:self) never fails {
+        FbLease:none = FbLease{ ok: false, outcome: FrameOutcome.FlipPending, age: 0i64 };
+        if (self.paused) { none.outcome = FrameOutcome.Paused; pass none; }
+        if (!self.connected) { none.outcome = FrameOutcome.Disconnected; pass none; }
+        if (self.pending != 0i64) { pass none; }
+        // Not the one on the screen, and of the others the one that lacks least
+        if (self.current < 0i64) {
+            int64:i = 0i64;
+            while (i < 3i64) decreases (3i64 - i) {
+                DumbBuffer:b = self.buffers[i];
+                if ((b.fb != 0i64) && (b.fb != self.front)) {
+                    if (self.current < 0i64) { self.current = i; }
+                    else if (b.drawn > self.buffers[self.current].drawn) { self.current = i; }
+                }
+                i = i + 1i64;
+            }
+        }
+        if (self.current < 0i64) { pass none; }
+        int64:drawn = self.buffers[self.current].drawn;
+        pass FbLease{ ok: true, outcome: FrameOutcome.Presented, age: is (drawn == 0i64) : 0i64 : self.frames - drawn + 1i64 };
+    };
+    func:put = NIL(DrmKmsTarget<T>->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+        if ((self.current < 0i64) || (self.current >= 3i64)) { pass NIL; }
+        DumbBuffer:b = self.buffers[self.current];
+        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: b.pitch, offset: 0i64 };
+        drop write_rows(b, d, pixels, stride, x, y, width, height);
+        pass NIL;
+    };
+    func:show = FrameOutcome(DrmKmsTarget<T>->:self, DirtyRegion->:changed) never fails {
+        if ((self.current < 0i64) || (self.current >= 3i64)) { pass FrameOutcome.FlipPending; }
+        // The same picture again: the screen has it
+        if ((changed.count == 0i64) && (!self.fresh)) {
+            self.frames = self.frames + 1i64;
+            self.buffers[self.current].drawn = self.frames;
+            pass FrameOutcome.Presented;
+        }
+        FrameOutcome:o = raw commit(self, self.buffers[self.current].fb, changed);
+        if (o == FrameOutcome.Presented) {
+            self.frames = self.frames + 1i64;
+            self.buffers[self.current].drawn = self.frames;
+            self.current = -1i64;
+        }
+        else if (self.fresh) { drop forget_buffers(self); }
+        pass o;
+    };
+};
+
+// --- Events, and other sessions
+
+// What can be waited for with poll or epoll: it is readable when a flip is over.
+pub func:fb_drm_event_fd<T: KmsIo> = int64(DrmKmsTarget<T>->:t) never fails { pass (raw t.io.number()); };
+
+// Reads what the kernel has written, without waiting, and says how many flips are over.
+pub func:fb_drm_dispatch_events<T: KmsIo> = int64(DrmKmsTarget<T>->:t) never fails {
+    int64:flips = 0i64;
+    if (t.desk.bytes == 0i64) { pass 0i64; }
+    int64:n = raw t.io.events(t.desk.address + AT_EVENTS, EVENT_ROOM);
+    int64:at = 0i64;
+    while (at + EVENT_HEAD <= n) decreases (n - at) {
+        int64:kind = raw get4(t, AT_EVENTS + at + EVENT_TYPE);
+        int64:length = raw get4(t, AT_EVENTS + at + EVENT_LENGTH);
+        if ((length < EVENT_HEAD) || (length > n - at)) { break; }
+        if ((kind == FLIP_COMPLETE) && (length >= EVENT_BYTES) && (t.pending != 0i64)) {
+            // One of a commit from before a pause isn't meant
+            if ((raw word(@t.desk, AT_EVENTS + at + EVENT_DATA, 8i64)) == t.serial) {
+                t.front = t.pending;
+                t.pending = 0i64;
+                flips = flips + 1i64;
+            }
+        }
+        at = at + length;
+    }
+    pass flips;
+};
+
+// Another session gets the screen. Nothing is shown before fb_drm_resume, and the first frame after it is a whole one.
+pub func:fb_drm_pause<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
+    if (t.paused) { pass NIL; }
+    t.paused = true;
+    drop forget_buffers(t);
+    if (t.mastered) { drop begin(t, 8i64); discard(raw ask(t, DRM_DROP_MASTER)); }
+    pass NIL;
+};
+
+pub func:fb_drm_resume<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
+    if (!t.paused) { pass NIL; }
+    if (t.mastered) {
+        drop begin(t, 8i64);
+        if (!(raw ask(t, DRM_SET_MASTER))) { pass NIL; }            // not yet
+    }
+    t.paused = false;
+    drop forget_buffers(t);
+    pass NIL;
+};
+
+// Shows a framebuffer of fb_drm_import_dmabuf in place of one of the buffers here. These know nothing of it, and are drawn as a whole when they are shown again.
+pub func:fb_drm_present_imported<T: KmsIo> = FrameOutcome(DrmKmsTarget<T>->:t, int64:fb, DirtyRegion->:changed) never fails {
+    if (fb == 0i64) { pass FrameOutcome.Disconnected; }
+    FrameOutcome:o = raw commit(t, fb, changed);
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { t.buffers[i].drawn = 0i64; i = i + 1i64; }
+    t.current = -1i64;
+    pass o;
+};

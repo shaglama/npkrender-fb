@@ -1,0 +1,197 @@
+mod:vm_screens;
+
+// The only program of a virtual machine that tests/vm_screens.py starts with a real kernel: it mounts what it needs, loads the drivers of the graphics card, plays a script on the screen, and turns
+// the machine off. Each time that it says HOLD on its serial line, the test takes a picture of the screen.
+use "../src/backends/kernel_abi.npk".*;
+use "../src/backends/kms_io.npk".*;
+use "../src/backends/linux_drm_atomic_flip.npk".*;
+use "../src/backends/linux_drm_kms.npk".*;
+use "../src/backends/linux_fbdev.npk".*;
+use "../src/contracts/fb_target.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./batch.npk".*;
+use "./player.npk".*;
+use "./words.npk".*;
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_NANOSLEEP = 35i64;
+fixed int64:SYS_DUP2 = 33i64;
+fixed int64:SYS_IOCTL = 16i64;
+fixed int64:SYS_MKDIRAT = 258i64;
+fixed int64:SYS_MOUNT = 165i64;
+fixed int64:SYS_REBOOT = 169i64;
+fixed int64:SYS_OPENAT = 257i64;
+fixed int64:SYS_FINIT_MODULE = 313i64;
+fixed int64:HERE = -100i64;
+fixed int64:SERIAL = 2i64;
+
+func:done = int64(Result<int64>:r) never fails { pass r ?| -1i64; };
+
+func:nap = NIL(int64:ms) never fails {
+    int64[2]:t = [ms / 1000i64, (ms % 1000i64) * 1000000i64];
+    discard(raw done(sys(SYS_NANOSLEEP, t[0i64...2i64].ptr, 0i64)));
+    pass NIL;
+};
+
+func:hold = int64(string:word) never fails {
+    uint8[8]:b = [];
+    drop say(SERIAL, word);
+    pass (raw done(sys(SYS_READ, 0i64, b[0i64...8i64].ptr, 1i64)));
+};
+
+// A path with the 0 behind it that the kernel wants.
+struct:Ended = { uint8[64]:b; };
+func:path_of = Ended(string:s) never fails {
+    Ended:p = Ended{ b: [] };
+    fixed uint8[]:d = string_bytes(s);
+    int64:i = 0i64;
+    while ((i < d.len) && (i < 63i64)) decreases (d.len - i) { p.b[i] = d[i]; i = i + 1i64; }
+    pass p;
+};
+
+func:open_it = int64(string:s, int64:flags) never fails { Ended:p = raw path_of(s); pass (raw done(sys(SYS_OPENAT, HERE, p.b[0i64...64i64].ptr, flags, 420i64))); };
+
+func:mount_it = NIL(string:kind, string:place) never fails {
+    Ended:k = raw path_of(kind);
+    Ended:p = raw path_of(place);
+    discard(raw done(sys(SYS_MKDIRAT, HERE, p.b[0i64...64i64].ptr, 493i64)));
+    discard(raw done(sys(SYS_MOUNT, k.b[0i64...64i64].ptr, p.b[0i64...64i64].ptr, k.b[0i64...64i64].ptr, 0i64, 0i64)));
+    pass NIL;
+};
+
+func:begin_machine = NIL() never fails {
+    drop mount_it("proc", "/proc");
+    drop mount_it("sysfs", "/sys");
+    drop mount_it("devtmpfs", "/dev");
+    int64:line = raw open_it("/dev/ttyS0", 2i64);
+    // Bytes as they are
+    uint8[64]:t = [];
+    discard(raw done(sys(SYS_IOCTL, line, 21505i64, t[0i64...64i64].ptr)));
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { if ((i < 8i64) || (i >= 12i64)) { t[i] = 0u8; } i = i + 1i64; }
+    t[23i64] = 1u8;
+    discard(raw done(sys(SYS_IOCTL, line, 21506i64, t[0i64...64i64].ptr)));
+    discard(raw done(sys(SYS_DUP2, line, 0i64)));
+    discard(raw done(sys(SYS_DUP2, line, SERIAL)));
+    discard(raw done(sys(SYS_DUP2, raw open_it("/answers", 577i64), 1i64)));
+    // The drivers, in their order
+    uint8[1]:none = [];
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:f = raw open_it(`/driver&{i}`, 0i64);
+        if (f >= 0i64) { drop say(SERIAL, `driver &{raw done(sys(SYS_FINIT_MODULE, f, none[0i64...1i64].ptr, 4i64))}`); }
+        i = i + 1i64;
+    }
+    drop nap(700i64);
+    pass NIL;
+};
+
+func:end_machine = NIL() never fails {
+    FileBytes:a = raw load_file("/answers");
+    drop say(SERIAL, "ANSWERS");
+    int64:i = 0i64;
+    string:digits = "0123456789abcdef";
+    fixed uint8[]:d = string_bytes(digits);
+    buffer:out = buffer_new((2i64 * a.bytes.len) + 1i64);
+    while (i < a.bytes.len) decreases (a.bytes.len - i) {
+        int64:v = a.bytes[i] => int64;
+        out[2i64 * i] = d[v >> 4i64];
+        out[(2i64 * i) + 1i64] = d[v & 15i64];
+        i = i + 1i64;
+    }
+    out[2i64 * i] = 10u8;
+    discard(raw write_full(SERIAL, out[0i64...out.len]));
+    drop nap(300i64);
+    discard(raw done(sys(SYS_REBOOT, 4276215469i64, 672274793i64, 1126301404i64, 0i64)));
+    pass NIL;
+};
+
+impl:DrmKmsTarget<SysKms>:Watched = {
+    func:picture = NIL(DrmKmsTarget<SysKms>->:_~self, Out->:_~o) never fails { pass NIL; };
+    func:resize = bool(DrmKmsTarget<SysKms>->:_~self, int64:_~width, int64:_~height) never fails { pass false; };
+    func:tell = int64(DrmKmsTarget<SysKms>->:self, int64:what, int64:a, int64:_~b) never fails {
+        pick (what) {
+            (1i64) { int64:i = 0i64; int64:n = 0i64; while ((i < 1000i64) && (n == 0i64)) decreases (1000i64 - i) { n = raw fb_drm_dispatch_events(self); if (n == 0i64) { drop nap(1i64); } i = i + 1i64; } pass (n * 10000i64) + i; },
+            (2i64) { pass (raw hold("HOLD")); },
+            (3i64) { drop fb_drm_pause(self); pass 0i64; },
+            (4i64) { drop fb_drm_resume(self); pass (is (self.paused) : 0i64 : 1i64); },
+            (5i64) { OutputChange:c = raw fb_drm_rescan_outputs(self); pass (is (c == OutputChange.Unchanged) : 0i64 : (is (c == OutputChange.ModesChanged) : 1i64 : (is (c == OutputChange.Disconnected) : 2i64 : 3i64))); },
+            (8i64) { drop fb_drm_close(self); pass 0i64; },
+            (14i64) { pass (is (raw fb_drm_set_mode(self, a)) : 1i64 : 0i64); },
+            (16i64) { List<DrmFormat>:f = raw list_init::<DrmFormat>(4i64); pass (raw fb_drm_scanout_formats(self, @f)); },
+            (18i64) { pass (is (self.fault == DrmFault.None) : 0i64 : (is (self.fault == DrmFault.NoDevice) : 1i64 : (is (self.fault == DrmFault.NoOutput) : 2i64 : (is (self.fault == DrmFault.NoCrtc) : 3i64 : 4i64)))); },
+            (19i64) { pass (is (self.modern) : 1i64 : 0i64) + (is (self.mastered) : 2i64 : 0i64) + (is (self.has_modifiers) : 4i64 : 0i64) + (is (self.props.damage != 0i64) : 8i64 : 0i64) + (is (self.can_dirty) : 16i64 : 0i64); },
+            (22i64) { pass self.modes.count; },
+            (23i64) { pass self.modes[a].width + (10000i64 * self.modes[a].height) + (100000000i64 * self.modes[a].refresh); },
+            (*) { pass self.buffers[0i64].pitch; }
+        }
+    };
+};
+impl:FbdevTarget<SysKms>:Watched = {
+    func:picture = NIL(FbdevTarget<SysKms>->:_~self, Out->:_~o) never fails { pass NIL; };
+    func:resize = bool(FbdevTarget<SysKms>->:_~self, int64:_~width, int64:_~height) never fails { pass false; };
+    func:tell = int64(FbdevTarget<SysKms>->:self, int64:what, int64:_~a, int64:_~b) never fails {
+        pick (what) {
+            (2i64) { pass (raw hold("HOLD")); },
+            (8i64) { drop fb_fbdev_close(self); pass 0i64; },
+            (18i64) { pass (is (self.fault == FbdevFault.None) : 0i64 : (is (self.fault == FbdevFault.NoDevice) : 1i64 : (is (self.fault == FbdevFault.NoPixels) : 2i64 : 3i64))); },
+            (19i64) { pass (is (self.two) : 1i64 : 0i64) + (is (self.mode_before >= 0i64) : 2i64 : 0i64); },
+            (*) { pass self.desc.pitch; }
+        }
+    };
+};
+
+// /case has the script: 0 for DRM/KMS and 1 for the old frame buffer, and for the first, as bits, three buffers (2), 16 bits for a pixel (4) and the old calls (8).
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 5i64) { exit 1i32; }
+    drop begin_machine();
+    int64:console = raw open_it("/dev/tty0", 2i64);
+    drop say(console, "\n\n   This is the console.");
+    discard(raw hold("READY"));
+    FileBytes:file = raw load_file("/case");
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    Case:c = raw case_at(b, 0i64);
+    int64:how = c.n[1i64];
+    if (c.n[0i64] == 0i64) {
+        DrmOptions:p = DEFAULT_DRM_OPTIONS;
+        if ((how & 2i64) != 0i64) { p.buffers = 3i64; }
+        if ((how & 4i64) != 0i64) { p.format = PixelFormat.Rgb565; }
+        if ((how & 8i64) != 0i64) { p.legacy = true; }
+        Ended:card = raw path_of("/dev/dri/card0");
+        DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms(card.b[0i64...15i64], p);
+        drop play(@t, true, b[0i64...c.to], c.from, @o);
+        drop fb_drm_close(@t);
+    } else {
+        Ended:device = raw path_of("/dev/fb0");
+        Ended:tty = raw path_of("/dev/tty0");
+        FbdevTarget<SysKms>:t = raw fb_open_fbdev(device.b[0i64...9i64], tty.b[0i64...10i64]);
+        drop play(@t, true, b[0i64...c.to], c.from, @o);
+        drop fb_fbdev_close(@t);
+    }
+    discard(raw hold("CLOSED"));
+    drop end_machine();
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

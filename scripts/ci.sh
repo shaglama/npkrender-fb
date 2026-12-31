@@ -56,7 +56,11 @@ step "WP-08 blending, text in linear light, blend modes and gradients (AT-FB-09,
 step "WP-09 outlines as coverage (AT-FB-11)" python3 -B tests/wp09_strips.py
 step "WP-10 the formats of screens and windows (AT-FB-12 to 14)" python3 -B tests/wp10_scanout.py
 step "WP-11, WP-12 the buffers of a window, and memory of others (AT-FB-02, 05, 14, 15)" python3 -B tests/wp11_buffers.py
+step "WP-13 the old frame buffer (AT-FB-16, 19)" python3 -B tests/wp13_fbdev.py
+step "WP-14, WP-15, WP-21, WP-22 screens through DRM/KMS (AT-FB-17 to 19)" python3 -B tests/wp14_screens.py
 step "WP-16, WP-17, WP-23 whole frames, in parts and scrolled, next to the formulas (AT-FB-05, 20)" python3 -B tests/wp16_frames.py
 step "WP-18, WP-19 blurred backdrops and a pointer (AT-FB-21)" python3 -B tests/wp18_effects.py
+step "WP-20 sixteen pictures that stay as they are (AT-FB-20)" python3 -B tests/wp20_golden.py
+step "screens on a real kernel, where there is one to be read" python3 -B tests/vm_screens.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

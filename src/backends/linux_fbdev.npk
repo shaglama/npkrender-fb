@@ -1,0 +1,215 @@
+mod:linux_fbdev;
+
+// The old way to the screen, /dev/fb0, for machines whose kernel has nothing else: its memory is mapped and written to as it is. While that goes on the console has to keep quiet, and
+// afterwards it gets its text back. Nothing does that for a program that dies: see fb_emergency_text_mode.
+use "../contracts/fb_target.npk".*;
+use "../contracts/pixel_scanout.npk".*;
+use "../contracts/primitives_fb.npk".*;
+use "../damage/dirty_region.npk".*;
+use "../kernels/scanout_convert.npk".*;
+use "./kernel_abi.npk".*;
+use "./kms_io.npk".*;
+
+fixed int64:PACKED_PIXELS = 0i64;
+fixed int64:TRUE_COLOUR = 2i64;
+fixed int64:DIRECT_COLOUR = 4i64;
+fixed int64:TEXT_MODE = 0i64;
+fixed int64:GRAPHICS_MODE = 1i64;
+
+// On the desk
+fixed int64:AT_VAR = 0i64;              // what the device says of its mode
+fixed int64:AT_VAR_BEFORE = 256i64;
+fixed int64:AT_FIX = 512i64;
+fixed int64:AT_WORD = 768i64;
+fixed int64:FB_DESK_BYTES = 4096i64;
+
+#[derive(Copy)]
+pub enum:FbdevFault = {
+    None;
+    NoDevice;
+    NoPixels;               // characters, planes, a palette or grey ones
+    NoMemory;               // it can't be mapped, or is smaller than its rows
+};
+
+pub struct:FbdevTarget<T> = {
+    T:io;
+    T:console;                          // the terminal of the screen, or none
+    Desk:desk;
+    FbdevFault:fault;
+    ScanoutDesc:desc;                   // of the first of two pictures, if there are two
+    int64:address; int64:bytes;
+    bool:two;                           // the memory has room for another one, and the screen can go there
+    bool:waits;                         // for the moment between two pictures of the screen
+    int64[2]:drawn;                     // in which frame, or 0
+    int64:frames;
+    int64:front;
+    int64:current;                      // the picture that is drawn into
+    int64:shown_at;                     // where in the memory the screen was in the beginning
+    int64:mode_before;                  // of the console, or -1 when it was not changed
+    bool:changed;                       // the screen is somewhere else than in the beginning
+};
+
+func:var<T: KmsIo> = int64(FbdevTarget<T>->:t, int64:field) never fails { pass (raw word(@t.desk, AT_VAR + field, 4i64)); };
+
+// The format with these places of its colours, if it has a name.
+pub func:format_with = PixelFormat(BitfieldLayout:l) never fails {
+    PixelFormat[7]:known = [PixelFormat.Xrgb8888, PixelFormat.Argb8888, PixelFormat.Xbgr8888, PixelFormat.Abgr8888, PixelFormat.Bgr888, PixelFormat.Rgb888, PixelFormat.Rgb565];
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        BitfieldLayout:k = raw layout_of(known[i]);
+        if ((k.bytes == l.bytes) && (k.red_at == l.red_at) && (k.red_bits == l.red_bits) && (k.green_at == l.green_at) && (k.green_bits == l.green_bits) && (k.blue_at == l.blue_at)
+            && (k.blue_bits == l.blue_bits) && (k.alpha_bits == l.alpha_bits) && ((k.alpha_at == l.alpha_at) || (k.alpha_bits == 0i64))) { pass known[i]; }
+        i = i + 1i64;
+    }
+    pass PixelFormat.Bitfield;
+};
+
+fixed ScanoutDesc:NOTHING = ScanoutDesc{ format: PixelFormat.Bgra8Premul,
+    layout: BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 },
+    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64 };
+
+func:describe<T: KmsIo> = FbdevFault(FbdevTarget<T>->:t) never fails {
+    if ((raw t.io.number()) < 0i64) { pass FbdevFault.NoDevice; }
+    if (t.desk.bytes == 0i64) { pass FbdevFault.NoMemory; }
+    if ((raw t.io.ioctl(FBIOGET_VSCREENINFO, t.desk.address + AT_VAR)) == KMS_REFUSED) { pass FbdevFault.NoDevice; }
+    if ((raw t.io.ioctl(FBIOGET_FSCREENINFO, t.desk.address + AT_FIX)) == KMS_REFUSED) { pass FbdevFault.NoDevice; }
+    int64:i = 0i64;
+    while (i < VAR_BYTES) decreases (VAR_BYTES - i) { drop put_word(@t.desk, AT_VAR_BEFORE + i, 1i64, raw word(@t.desk, AT_VAR + i, 1i64)); i = i + 1i64; }
+    int64:visual = raw word(@t.desk, AT_FIX + FIX_VISUAL, 4i64);
+    int64:bits = raw var(t, VAR_BITS);
+    if ((raw word(@t.desk, AT_FIX + FIX_TYPE, 4i64)) != PACKED_PIXELS) { pass FbdevFault.NoPixels; }
+    if (((visual != TRUE_COLOUR) && (visual != DIRECT_COLOUR)) || ((raw var(t, VAR_GREY)) != 0i64) || ((bits != 16i64) && (bits != 24i64) && (bits != 32i64))) { pass FbdevFault.NoPixels; }
+    // Each colour: where, how many bits, and whether they are the other way round, which nothing has
+    if (((raw var(t, VAR_RED + 8i64)) | (raw var(t, VAR_GREEN + 8i64)) | (raw var(t, VAR_BLUE + 8i64))) != 0i64) { pass FbdevFault.NoPixels; }
+    BitfieldLayout:l = BitfieldLayout{ bytes: bits / 8i64, red_at: raw var(t, VAR_RED), red_bits: raw var(t, VAR_RED + 4i64), green_at: raw var(t, VAR_GREEN), green_bits: raw var(t, VAR_GREEN + 4i64),
+                                       blue_at: raw var(t, VAR_BLUE), blue_bits: raw var(t, VAR_BLUE + 4i64), alpha_at: raw var(t, VAR_ALPHA), alpha_bits: raw var(t, VAR_ALPHA + 4i64) };
+    int64:pitch = raw word(@t.desk, AT_FIX + FIX_PITCH, 4i64);
+    ScanoutDesc:d = ScanoutDesc{ format: raw format_with(l), layout: l, width: raw var(t, VAR_WIDTH), height: raw var(t, VAR_HEIGHT), pitch: pitch, offset: 0i64 };
+    int64:x = raw var(t, VAR_X);
+    int64:y = raw var(t, VAR_Y);
+    int64:bytes = raw word(@t.desk, AT_FIX + FIX_SIZE, 4i64);
+    if (!(raw scanout_is_good(d, bytes))) { pass FbdevFault.NoMemory; }
+    // Two pictures below each other, the first where the memory begins; or the one that is shown, wherever that is
+    t.two = ((raw var(t, VAR_ALL_HEIGHT)) >= 2i64 * d.height) && (x == 0i64) && (2i64 * d.height * pitch <= bytes);
+    if ((x > MOST_SIDE) || (y > MOST_SIDE)) { pass FbdevFault.NoMemory; }
+    ScanoutDesc:shown = d;
+    shown.offset = (y * pitch) + (x * l.bytes);
+    if (!(raw scanout_is_good(shown, bytes))) { pass FbdevFault.NoMemory; }
+    if (!t.two) { d = shown; }
+    t.shown_at = shown.offset;
+    int64:address = raw t.io.map(0i64, bytes);
+    if (address == KMS_REFUSED) { pass FbdevFault.NoMemory; }
+    t.address = address;
+    t.bytes = bytes;
+    t.desc = d;
+    t.front = is (t.two && (y >= d.height)) : 1i64 : 0i64;
+    pass FbdevFault.None;
+};
+
+func:quiet_console<T: KmsIo> = NIL(FbdevTarget<T>->:t) never fails {
+    if ((raw t.console.number()) < 0i64) { pass NIL; }
+    drop put_word(@t.desk, AT_WORD, 8i64, 0i64);
+    if ((raw t.console.ioctl(KDGETMODE, t.desk.address + AT_WORD)) == KMS_REFUSED) { pass NIL; }
+    int64:before = raw word(@t.desk, AT_WORD, 4i64);
+    if ((raw t.console.ioctl(KDSETMODE, GRAPHICS_MODE)) != KMS_REFUSED) { t.mode_before = before; }
+    pass NIL;
+};
+
+// The device behind `io`, and the terminal behind `console`. When something is missing, `fault` says what, the width is 0, and everything is as it was before.
+pub func:fb_open_fbdev_on<T: KmsIo> = FbdevTarget<T>(move T:io, move T:console) never fails {
+    FbdevTarget<T>:t = FbdevTarget{ io: move(io), console: move(console), desk: raw desk(FB_DESK_BYTES), fault: FbdevFault.None, desc: NOTHING, address: 0i64, bytes: 0i64, two: false, waits: true,
+                                    drawn: [], frames: 0i64, front: 0i64, current: 0i64, shown_at: 0i64, mode_before: -1i64, changed: false };
+    FbdevFault:f = raw describe(@t);
+    if (f == FbdevFault.None) { drop quiet_console(@t); }
+    else {
+        drop fb_fbdev_close(@t);
+        t.fault = f;
+    }
+    pass t;
+};
+
+// "/dev/fb0" and the terminal, "/dev/tty0" or that of the program; each path ends with a 0. An empty second one leaves the console alone.
+pub func:fb_open_fbdev = FbdevTarget<SysKms>(uint8[]:path, uint8[]:terminal) never fails { pass (raw fb_open_fbdev_on(raw sys_open(path), raw sys_open(terminal))); };
+
+// Shows what the console had, gives it its text back, and lets go of everything. The target can't be used any more.
+pub func:fb_fbdev_close<T: KmsIo> = NIL(FbdevTarget<T>->:t) never fails {
+    if (t.address != 0i64) { drop t.io.unmap(t.address, t.bytes); }
+    if (t.changed && (t.desk.bytes > 0i64)) { discard(raw t.io.ioctl(FBIOPUT_VSCREENINFO, t.desk.address + AT_VAR_BEFORE)); }
+    if (t.mode_before >= 0i64) { discard(raw t.console.ioctl(KDSETMODE, t.mode_before)); }
+    t.address = 0i64;
+    t.bytes = 0i64;
+    t.desc = NOTHING;
+    t.mode_before = -1i64;
+    t.changed = false;
+    drop leave_desk(@t.desk);
+    drop t.io.hang_up();
+    drop t.console.hang_up();
+    pass NIL;
+};
+
+// The console has been there: the next frame is copied as a whole.
+pub func:fb_fbdev_forget<T: KmsIo> = NIL(FbdevTarget<T>->:t) never fails { t.drawn = []; pass NIL; };
+
+func:write_picture = NIL(int64:address, int64:bytes, ScanoutDesc:d, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+    if (bytes < 1i64) { pass NIL; }
+    uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(address), bytes);
+    discard(raw flush_tile_to_scanout(pixels, stride, width, height, d, x, y, memory));
+    pass NIL;
+};
+
+impl:<T: KmsIo>:FbdevTarget<T>:FbTarget = {
+    func:size = TargetSize(FbdevTarget<T>->:self) never fails { pass TargetSize{ width: self.desc.width, height: self.desc.height, pixel_bytes: self.desc.layout.bytes }; };
+    func:lease = FbLease(FbdevTarget<T>->:self) never fails {
+        self.current = is (self.two) : 1i64 - self.front : 0i64;
+        int64:drawn = self.drawn[self.current];
+        pass FbLease{ ok: self.address != 0i64, outcome: is (self.address != 0i64) : FrameOutcome.Presented : FrameOutcome.Disconnected, age: is (drawn == 0i64) : 0i64 : self.frames - drawn + 1i64 };
+    };
+    func:put = NIL(FbdevTarget<T>->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+        ScanoutDesc:d = self.desc;
+        d.offset = d.offset + (self.current * d.height * d.pitch);
+        drop write_picture(self.address, self.bytes, d, pixels, stride, x, y, width, height);
+        pass NIL;
+    };
+    func:show = FrameOutcome(FbdevTarget<T>->:self, DirtyRegion->:changed) never fails {
+        self.frames = self.frames + 1i64;
+        self.drawn[self.current] = self.frames;
+        if ((!self.two) || (changed.count == 0i64)) { pass FrameOutcome.Presented; }
+        drop put_word(@self.desk, AT_VAR + VAR_Y, 4i64, self.current * self.desc.height);
+        drop put_word(@self.desk, AT_VAR + VAR_ACTIVATE, 4i64, 0i64);
+        if ((raw self.io.ioctl(FBIOPAN_DISPLAY, self.desk.address + AT_VAR)) == KMS_REFUSED) {
+            // It says that it can and it can't: from now on there is one picture, the one that is shown
+            self.two = false;
+            self.desc.offset = is (self.changed) : self.front * self.desc.height * self.desc.pitch : self.shown_at;
+            self.current = 0i64;
+            self.drawn = [];
+            pass FrameOutcome.NoFreeSlot;
+        }
+        self.changed = true;
+        self.front = self.current;
+        if (self.waits) {
+            // Until the screen is there, the next frame must not be drawn into what it still shows
+            drop put_word(@self.desk, AT_WORD, 8i64, 0i64);
+            self.waits = ((raw self.io.ioctl(FBIO_WAITFORVSYNC, self.desk.address + AT_WORD)) != KMS_REFUSED);
+        }
+        pass FrameOutcome.Presented;
+    };
+};
+
+// For the failsafe of a program that has the console in graphics: it can be called whatever has happened, takes no memory, and doesn't mind when there is no console.
+pub func:fb_emergency_text_mode = NIL() never fails {
+    uint8[9]:own = [47u8, 100u8, 101u8, 118u8, 47u8, 116u8, 116u8, 121u8, 0u8];
+    uint8[10]:first = [47u8, 100u8, 101u8, 118u8, 47u8, 116u8, 116u8, 121u8, 48u8, 0u8];
+    SysKms:t = raw sys_open(own[0i64...9i64]);
+    bool:done = false;
+    if (t.handle >= 0i64) {
+        done = ((raw t.ioctl(KDSETMODE, TEXT_MODE)) != KMS_REFUSED);
+        drop t.hang_up();
+    }
+    if (done) { pass NIL; }
+    t = raw sys_open(first[0i64...10i64]);
+    if (t.handle >= 0i64) {
+        discard(raw t.ioctl(KDSETMODE, TEXT_MODE));
+        drop t.hang_up();
+    }
+    pass NIL;
+};

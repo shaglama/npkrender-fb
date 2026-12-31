@@ -1,0 +1,66 @@
+{
+  "01 window": {
+    "of what": "6fdb7b403d7d429d",
+    "picture": "eab3529501915fa2e70c93731ab98d78e6e00faa4a91d0a1486a44708e6251a3"
+  },
+  "02 shadows": {
+    "of what": "7c5b25e2cf41c86e",
+    "picture": "b65fce68066df7df0d6a8fa6bac60cd279d807aee45dcc5c1ff32e22e61dd277"
+  },
+  "03 linear gradients": {
+    "of what": "988d146634f35af0",
+    "picture": "de80a07191b3df65e210ea3d1afe6502091c2f4f4c8de96060b3f3c980a48bbc"
+  },
+  "04 circles of colour": {
+    "of what": "b541791330e3eecc",
+    "picture": "30e26e1979867b5b77750c342026be568dd7f298c25775eb7a14f6f026bd677c"
+  },
+  "05 sweeps": {
+    "of what": "4576940351d0f079",
+    "picture": "7d58762ce5c9ae89ae9d4b17d58347810eea601c5a22571564bad824bf2ddeff"
+  },
+  "06 few colours": {
+    "of what": "a46c8212da2a478f",
+    "picture": "45c2adbd85d3457c9dc8d12e05faea492b3fd25a43a646662cecf7a0777bbe1b"
+  },
+  "07 outlines": {
+    "of what": "649643d3354d9c12",
+    "picture": "b0655aa1b1020596814e6f9ff71e3e58ee9ce3b532e4f111d8a3af7e435e35db"
+  },
+  "08 text": {
+    "of what": "6fa987e1d3668fd2",
+    "picture": "7ab692fb085f961797fbaaa344a24d5da0de438567bf350beda599f60c22e830"
+  },
+  "09 text in stripes": {
+    "of what": "9273305f9fcb8a7f",
+    "picture": "698fb1d930671b9f44cf20057e0c4e05a70c8cde57b6052667fe197b13a205f5"
+  },
+  "10 clips": {
+    "of what": "24108ac67de3eac2",
+    "picture": "2b4d6eb780dd96c801e52ec8df8bad56a207cc75ba61ec517446f961d25d01c5"
+  },
+  "11 blend modes": {
+    "of what": "3ee73724daf098b6",
+    "picture": "4699680b53680a596f3371201e7612fc62141b37c8da6352c1b31cca37418bb1"
+  },
+  "12 masks": {
+    "of what": "cdff97bc153f01a1",
+    "picture": "f67d78f59efdf92fcf3de824a7041e07990afdc2f1376a24e5cca6ee92d2f643"
+  },
+  "13 glass": {
+    "of what": "1793655716dfcfe3",
+    "picture": "9cbffa2f63922353115d1913168b4bfb6be67f631785d6f2b7ecb42fc8d8e003"
+  },
+  "14 pictures": {
+    "of what": "fc27f4e801daa0dc",
+    "picture": "e293217514c68e177b9e9ddb8c4e74950a2613c9699e843e3310a805c63d8704"
+  },
+  "15 typing": {
+    "of what": "d6d60c1beeafbbbf",
+    "picture": "63645ca7eaf1da90c2aaa4daaa1a88724043f31cf25c5a5ddeec580af6aaadfd"
+  },
+  "16 scrolling": {
+    "of what": "75956911ddfff0c7",
+    "picture": "715d9498124bd6d0709244e6a47eae051eef060076246d3415ee26d8f4cce7b0"
+  }
+}

@@ -48,7 +48,7 @@ func:number_of_error = int64(FbError:e) pure never fails {
     }
 };
 
-func:number_of_outcome = int64(FrameOutcome:o) pure never fails {
+pub func:number_of_outcome = int64(FrameOutcome:o) pure never fails {
     pick (o) {
         (FrameOutcome.Presented) { pass 0i64; }, (FrameOutcome.FlipPending) { pass 1i64; }, (FrameOutcome.NoFreeSlot) { pass 2i64; }, (FrameOutcome.Disconnected) { pass 3i64; },
         (FrameOutcome.Paused) { pass 4i64; }

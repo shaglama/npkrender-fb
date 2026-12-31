@@ -1,0 +1,761 @@
+mod:linux_drm_kms;
+
+// Screens of Linux through DRM/KMS: which connector, which part of the card drives it and with what mode, the buffers that it shows, and everything as it was before at the end. How a finished
+// buffer gets onto the screen is in linux_drm_atomic_flip.npk.
+use "../contracts/pixel_scanout.npk".*;
+use "../contracts/primitives_fb.npk".*;
+use "./kernel_abi.npk".*;
+use "./kms_io.npk".*;
+
+// Words of the kernel
+fixed int64:CAP_DUMB_BUFFER = 1i64;
+fixed int64:CAP_ADDFB2_MODIFIERS = 16i64;
+fixed int64:CLIENT_UNIVERSAL_PLANES = 2i64;
+fixed int64:CLIENT_ATOMIC = 3i64;
+fixed int64:OBJECT_CONNECTOR = 3233857728i64;
+fixed int64:OBJECT_CRTC = 3435973836i64;
+fixed int64:OBJECT_PLANE = 4008636142i64;
+fixed int64:CONNECTED = 1i64;
+fixed int64:MODE_PREFERRED = 8i64;
+fixed int64:PRIMARY_PLANE = 1i64;
+fixed int64:FB_HAS_MODIFIERS = 2i64;
+pub fixed int64:FOURCC_XRGB8888 = 875713112i64;
+pub fixed int64:FOURCC_RGB565 = 909199186i64;
+
+// Where things lie on the desk
+pub fixed int64:ARG = 0i64;                 // the structure of a call
+pub fixed int64:AT_CRTCS = 1024i64;         // four bytes for each, 64 of a kind at most
+pub fixed int64:AT_CONNECTORS = 1280i64;
+pub fixed int64:AT_ENCODERS = 1536i64;
+pub fixed int64:AT_MODES = 4096i64;
+pub fixed int64:AT_PROPS = 24576i64;
+pub fixed int64:AT_VALUES = 26624i64;
+pub fixed int64:AT_PLANES = 28672i64;
+pub fixed int64:AT_FORMATS = 29696i64;
+pub fixed int64:AT_LISTS = 30720i64;        // of a commit: objects, how many properties each has, these and their values
+pub fixed int64:AT_CLIPS = 31232i64;
+pub fixed int64:AT_MODE = 31744i64;         // that is set
+pub fixed int64:AT_BEFORE = 31872i64;       // what the crtc showed before
+pub fixed int64:AT_CONNECTOR = 32000i64;
+pub fixed int64:AT_EVENTS = 32768i64;
+pub fixed int64:AT_BLOB = 40960i64;
+pub fixed int64:EVENT_ROOM = 4096i64;
+fixed int64:BLOB_ROOM = 90112i64;
+fixed int64:DESK_BYTES = 131072i64;
+fixed int64:MOST_THINGS = 64i64;            // crtcs, connectors, encoders
+fixed int64:MOST_MODES = 256i64;
+fixed int64:MOST_PROPS = 256i64;
+fixed int64:MOST_PLANES = 256i64;
+fixed int64:MOST_FORMATS = 256i64;
+
+// --- The target
+
+#[derive(Copy)]
+pub enum:DrmFault = {
+    None;
+    NoDevice;               // it could not be opened, or is no card that a program can draw for by itself
+    NoOutput;               // nothing is connected, or not what was asked for
+    NoCrtc;                 // everything that could drive it is in use
+    NoMemory;
+    BadMode;
+};
+
+#[derive(Copy)]
+pub struct:DrmMode = { int64:width; int64:height; int64:refresh; bool:preferred; uint8[68]:bytes; };
+
+#[derive(Copy)]
+pub struct:DrmOptions = {
+    int64:connector;                            // 0 for the first that has a screen
+    int64:width; int64:height; int64:refresh;   // 0 for whatever the screen prefers
+    int64:buffers;                              // 2 or 3
+    PixelFormat:format;                         // Xrgb8888 or Rgb565
+    bool:take_master;                           // when nobody else, like logind, cares for that
+    bool:legacy;                                // the old calls only
+};
+pub fixed DrmOptions:DEFAULT_DRM_OPTIONS = DrmOptions{ connector: 0i64, width: 0i64, height: 0i64, refresh: 0i64, buffers: 2i64, format: PixelFormat.Xrgb8888, take_master: true, legacy: false };
+
+#[derive(Copy)]
+pub struct:DumbBuffer = { int64:handle; int64:fb; int64:address; int64:bytes; int64:pitch; int64:drawn; };      // in which frame it was drawn, or 0
+fixed DumbBuffer:NO_BUFFER = DumbBuffer{ handle: 0i64, fb: 0i64, address: 0i64, bytes: 0i64, pitch: 0i64, drawn: 0i64 };
+
+// The numbers that properties have on this card, 0 for one that isn't there.
+#[derive(Copy)]
+pub struct:KmsProps = {
+    int64:connector_crtc; int64:crtc_mode; int64:crtc_active; int64:fb; int64:crtc;
+    int64:src_x; int64:src_y; int64:src_w; int64:src_h; int64:crtc_x; int64:crtc_y; int64:crtc_w; int64:crtc_h;
+    int64:damage; int64:in_formats;             // the value of the last one, a blob
+};
+fixed KmsProps:NO_PROPS = KmsProps{ connector_crtc: 0i64, crtc_mode: 0i64, crtc_active: 0i64, fb: 0i64, crtc: 0i64, src_x: 0i64, src_y: 0i64, src_w: 0i64, src_h: 0i64, crtc_x: 0i64, crtc_y: 0i64,
+                                    crtc_w: 0i64, crtc_h: 0i64, damage: 0i64, in_formats: 0i64 };
+
+pub struct:DrmKmsTarget<T> = {
+    T:io;
+    Desk:desk;
+    DrmFault:fault;
+    DrmOptions:options;
+    int64:width; int64:height;          // of the mode, 0 without one
+    PixelFormat:format;
+    bool:modern;                        // or by the old calls
+    bool:has_modifiers;
+    bool:can_dirty;
+    bool:mastered;                      // by this process
+    int64:connector;
+    int64:crtc;
+    int64:plane;                        // the primary one of the crtc, 0 when it isn't known
+    KmsProps:props;
+    List<DrmMode>:modes;                // what the screen can do
+    int64:mm_width; int64:mm_height;    // its size, 0 when it doesn't say
+    int64:mode_blob;
+    DumbBuffer[3]:buffers;
+    int64:frames;
+    int64:current;                      // the buffer that is drawn into, or -1
+    int64:front;                        // the framebuffers on the screen, and on their way there, or 0
+    int64:pending;
+    int64:serial;                       // of commits, so that an event of one that was forgotten is known
+    bool:fresh;                         // the next commit has to set everything
+    bool:connected;
+    bool:paused;
+    bool:showed;                        // the screen was changed at all
+};
+
+func:low = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+
+// A call whose structure lies at ARG. False when the kernel refuses, and when the target is closed.
+pub func:ask<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:request) never fails {
+    if (t.desk.bytes == 0i64) { pass false; }
+    pass (raw t.io.ioctl(request, t.desk.address + ARG)) != KMS_REFUSED;
+};
+
+pub func:begin<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:bytes) never fails { drop wipe(@t.desk, ARG, bytes); pass NIL; };
+pub func:set4<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:at, int64:value) never fails { drop put_word(@t.desk, at, 4i64, value); pass NIL; };
+pub func:set8<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:at, int64:value) never fails { drop put_word(@t.desk, at, 8i64, value); pass NIL; };
+pub func:get4<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:at) never fails { pass (raw word(@t.desk, at, 4i64)); };
+pub func:place<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:at) never fails { pass t.desk.address + at; };
+
+func:has_cap<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:cap) never fails {
+    drop begin(t, CAP_BYTES);
+    drop set8(t, ARG + CAP_NAME, cap);
+    if (!(raw ask(t, DRM_GET_CAP))) { pass false; }
+    pass (raw word(@t.desk, ARG + CAP_VALUE, 8i64)) != 0i64;
+};
+
+func:wants_cap<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:cap) never fails {
+    drop begin(t, CAP_BYTES);
+    drop set8(t, ARG + CAP_NAME, cap);
+    drop set8(t, ARG + CAP_VALUE, 1i64);
+    pass (raw ask(t, DRM_SET_CLIENT_CAP));
+};
+
+// --- Finding things
+
+#[derive(Copy)]
+struct:Counts = { int64:crtcs; int64:connectors; };
+
+func:look_around<T: KmsIo> = Counts(DrmKmsTarget<T>->:t) never fails {
+    drop begin(t, RES_BYTES);
+    drop set8(t, ARG + RES_CRTCS, raw place(t, AT_CRTCS));
+    drop set8(t, ARG + RES_CONNECTORS, raw place(t, AT_CONNECTORS));
+    drop set8(t, ARG + RES_ENCODERS, raw place(t, AT_ENCODERS));
+    drop set4(t, ARG + RES_CRTC_COUNT, MOST_THINGS);
+    drop set4(t, ARG + RES_CONNECTOR_COUNT, MOST_THINGS);
+    drop set4(t, ARG + RES_ENCODER_COUNT, MOST_THINGS);
+    if (!(raw ask(t, DRM_GETRESOURCES))) { pass Counts{ crtcs: 0i64, connectors: 0i64 }; }
+    int64:crtcs = raw get4(t, ARG + RES_CRTC_COUNT);
+    int64:connectors = raw get4(t, ARG + RES_CONNECTOR_COUNT);
+    // More than there is room for are not written at all
+    pass Counts{ crtcs: is (crtcs > MOST_THINGS) : 0i64 : crtcs, connectors: is (connectors > MOST_THINGS) : 0i64 : connectors };
+};
+
+#[derive(Copy)]
+struct:Output = { bool:ok; bool:connected; int64:modes; int64:encoder; int64:encoders; int64:mm_width; int64:mm_height; };
+
+// What is at a connector. With `probe` the card asks the screen, which may take some hundredths of a second.
+func:look_at_connector<T: KmsIo> = Output(DrmKmsTarget<T>->:t, int64:connector, bool:probe) never fails {
+    Output:none = Output{ ok: false, connected: false, modes: 0i64, encoder: 0i64, encoders: 0i64, mm_width: 0i64, mm_height: 0i64 };
+    if (probe) {
+        drop begin(t, CON_BYTES);
+        drop set4(t, ARG + CON_ID, connector);
+        if (!(raw ask(t, DRM_GETCONNECTOR))) { pass none; }
+    }
+    drop begin(t, CON_BYTES);
+    drop set8(t, ARG + CON_ENCODERS, raw place(t, AT_ENCODERS));
+    drop set8(t, ARG + CON_MODES, raw place(t, AT_MODES));
+    drop set8(t, ARG + CON_PROPS, raw place(t, AT_PROPS));
+    drop set8(t, ARG + CON_VALUES, raw place(t, AT_VALUES));
+    drop set4(t, ARG + CON_MODE_COUNT, MOST_MODES);
+    drop set4(t, ARG + CON_PROP_COUNT, MOST_PROPS);
+    drop set4(t, ARG + CON_ENCODER_COUNT, MOST_THINGS);
+    drop set4(t, ARG + CON_ID, connector);
+    if (!(raw ask(t, DRM_GETCONNECTOR))) { pass none; }
+    int64:modes = raw get4(t, ARG + CON_MODE_COUNT);
+    int64:encoders = raw get4(t, ARG + CON_ENCODER_COUNT);
+    pass Output{ ok: true, connected: (raw get4(t, ARG + CON_STATE)) == CONNECTED, modes: is (modes > MOST_MODES) : 0i64 : modes, encoder: raw get4(t, ARG + CON_ENCODER),
+                 encoders: is (encoders > MOST_THINGS) : 0i64 : encoders, mm_width: raw get4(t, ARG + CON_MM_WIDTH), mm_height: raw get4(t, ARG + CON_MM_HEIGHT) };
+};
+
+func:read_mode = DrmMode(Desk->:d, int64:at) never fails {
+    DrmMode:m = DrmMode{ width: raw word(d, at + MODE_WIDTH, 2i64), height: raw word(d, at + MODE_HEIGHT, 2i64), refresh: raw word(d, at + MODE_REFRESH, 4i64),
+                         preferred: ((raw word(d, at + MODE_TYPE, 4i64)) & MODE_PREFERRED) != 0i64, bytes: [] };
+    int64:i = 0i64;
+    while (i < MODE_BYTES) decreases (MODE_BYTES - i) { m.bytes[i] = (raw word(d, at + i, 1i64)) =>! uint8; i = i + 1i64; }
+    pass m;
+};
+
+func:same_mode = bool(DrmMode:a, DrmMode:b) never fails {
+    int64:i = 0i64;
+    while (i < MODE_BYTES) decreases (MODE_BYTES - i) {
+        if (a.bytes[i] != b.bytes[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Reads the modes that look_at_connector has found into t.modes. Whether they are others than before.
+func:take_modes<T: KmsIo> = bool(DrmKmsTarget<T>->:t, Output:o) never fails {
+    bool:others = (t.modes.count != o.modes);
+    int64:i = 0i64;
+    while (i < o.modes) decreases (o.modes - i) {
+        DrmMode:m = raw read_mode(@t.desk, AT_MODES + (MODE_BYTES * i));
+        if (!others) { if (!(raw same_mode(m, t.modes[i]))) { others = true; } }
+        if (i < t.modes.count) { t.modes[i] = m; } else { drop list_push(@t.modes, m); }
+        i = i + 1i64;
+    }
+    while (t.modes.count > o.modes) decreases t.modes.count { discard(raw list_pop(@t.modes)); }
+    pass others;
+};
+
+// The mode with the size that was asked for and the nearest refresh rate, or the one that the screen prefers. -1 for none.
+func:best_mode<T: KmsIo> = int64(DrmKmsTarget<T>->:t) never fails {
+    int64:best = -1i64;
+    int64:off = 0i64;
+    int64:i = 0i64;
+    while (i < t.modes.count) decreases (t.modes.count - i) {
+        DrmMode:m = t.modes[i];
+        if (t.options.width > 0i64) {
+            if ((m.width == t.options.width) && (m.height == t.options.height)) {
+                int64:d = is (t.options.refresh == 0i64) : 0i64 - m.refresh : m.refresh - t.options.refresh;
+                if (t.options.refresh != 0i64) { if (d < 0i64) { d = 0i64 - d; } }
+                if ((best < 0i64) || (d < off)) { best = i; off = d; }
+            }
+        }
+        else if ((best < 0i64) || (m.preferred && (!t.modes[best].preferred))) { best = i; }
+        i = i + 1i64;
+    }
+    pass best;
+};
+
+func:crtcs_of<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:encoder) never fails {
+    drop begin(t, ENC_BYTES);
+    drop set4(t, ARG + ENC_ID, encoder);
+    if (!(raw ask(t, DRM_GETENCODER))) { pass 0i64; }
+    pass (raw get4(t, ARG + ENC_CRTCS));
+};
+
+func:crtc_of<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:encoder) never fails {
+    if (encoder == 0i64) { pass 0i64; }
+    drop begin(t, ENC_BYTES);
+    drop set4(t, ARG + ENC_ID, encoder);
+    if (!(raw ask(t, DRM_GETENCODER))) { pass 0i64; }
+    pass (raw get4(t, ARG + ENC_CRTC));
+};
+
+func:number_of_crtc<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:crtc, int64:count) never fails {
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        if ((raw get4(t, AT_CRTCS + (4i64 * i))) == crtc) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// The crtc for the connector: the one that it has already, or the first that its encoders can use and no other screen has.
+func:find_crtc<T: KmsIo> = int64(DrmKmsTarget<T>->:t, Counts:c, Output:o) never fails {
+    int64:crtc = raw crtc_of(t, o.encoder);
+    if ((raw number_of_crtc(t, crtc, c.crtcs)) >= 0i64) { pass crtc; }
+    int64:may = 0i64;
+    int64:i = 0i64;
+    while (i < o.encoders) decreases (o.encoders - i) { may = may | (raw crtcs_of(t, raw get4(t, AT_ENCODERS + (4i64 * i)))); i = i + 1i64; }
+    int64:used = 0i64;
+    i = 0i64;
+    while (i < c.connectors) decreases (c.connectors - i) {
+        int64:other = raw get4(t, AT_CONNECTORS + (4i64 * i));
+        if (other != t.connector) {
+            Output:x = raw look_at_connector(t, other, false);
+            if (x.connected) {
+                int64:n = raw number_of_crtc(t, raw crtc_of(t, x.encoder), c.crtcs);
+                if (n >= 0i64) { used = used | (1i64 << n); }
+            }
+        }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while ((i < c.crtcs) && (i < 32i64)) decreases (32i64 - i) {
+        if ((((may >> i) & 1i64) == 1i64) && (((used >> i) & 1i64) == 0i64)) { pass (raw get4(t, AT_CRTCS + (4i64 * i))); }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// --- Properties
+
+func:name_is<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:at, string:name) never fails {
+    fixed uint8[]:n = string_bytes(name);
+    if (n.len > 31i64) { pass false; }
+    int64:i = 0i64;
+    while (i < n.len) decreases (n.len - i) {
+        if ((raw word(@t.desk, at + i, 1i64)) != (n[i] => int64)) { pass false; }
+        i = i + 1i64;
+    }
+    pass (raw word(@t.desk, at + n.len, 1i64)) == 0i64;
+};
+
+// How many properties the object has. Their numbers and values are on the desk then.
+func:look_at_props<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:object, int64:kind) never fails {
+    drop begin(t, OBJ_BYTES);
+    drop set8(t, ARG + OBJ_PROPS, raw place(t, AT_PROPS));
+    drop set8(t, ARG + OBJ_VALUES, raw place(t, AT_VALUES));
+    drop set4(t, ARG + OBJ_COUNT, MOST_PROPS);
+    drop set4(t, ARG + OBJ_ID, object);
+    drop set4(t, ARG + OBJ_TYPE, kind);
+    if (!(raw ask(t, DRM_OBJ_GETPROPERTIES))) { pass 0i64; }
+    int64:n = raw get4(t, ARG + OBJ_COUNT);
+    pass (is (n > MOST_PROPS) : 0i64 : n);
+};
+
+// Asks for the name of the i-th of them, which lies at ARG + PROP_NAME then.
+func:prop_at<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:i) never fails {
+    int64:id = raw get4(t, AT_PROPS + (4i64 * i));
+    drop begin(t, PROP_BYTES);
+    drop set4(t, ARG + PROP_ID, id);
+    pass (is (raw ask(t, DRM_GETPROPERTY)) : id : 0i64);
+};
+
+func:plane_kind<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:plane) never fails {
+    int64:n = raw look_at_props(t, plane, OBJECT_PLANE);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((raw prop_at(t, i)) != 0i64) { if (raw name_is(t, ARG + PROP_NAME, "type")) { pass (raw word(@t.desk, AT_VALUES + (8i64 * i), 8i64)); } }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// The primary plane of the crtc with this place in the list.
+func:find_plane<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:which) never fails {
+    drop begin(t, PLANES_BYTES);
+    drop set8(t, ARG + PLANES_IDS, raw place(t, AT_PLANES));
+    drop set4(t, ARG + PLANES_COUNT, MOST_PLANES);
+    if (!(raw ask(t, DRM_GETPLANERESOURCES))) { pass 0i64; }
+    int64:n = raw get4(t, ARG + PLANES_COUNT);
+    if (n > MOST_PLANES) { pass 0i64; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:plane = raw get4(t, AT_PLANES + (4i64 * i));
+        drop begin(t, PLANE_BYTES);
+        drop set4(t, ARG + PLANE_ID, plane);
+        if (raw ask(t, DRM_GETPLANE)) {
+            if ((((raw get4(t, ARG + PLANE_CRTCS)) >> which) & 1i64) == 1i64) { if ((raw plane_kind(t, plane)) == PRIMARY_PLANE) { pass plane; } }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// Whether everything is there that the new calls need.
+func:find_props<T: KmsIo> = bool(DrmKmsTarget<T>->:t) never fails {
+    KmsProps:p = NO_PROPS;
+    int64:n = raw look_at_props(t, t.connector, OBJECT_CONNECTOR);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:id = raw prop_at(t, i);
+        if (raw name_is(t, ARG + PROP_NAME, "CRTC_ID")) { p.connector_crtc = id; }
+        i = i + 1i64;
+    }
+    n = raw look_at_props(t, t.crtc, OBJECT_CRTC);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:id = raw prop_at(t, i);
+        if (raw name_is(t, ARG + PROP_NAME, "MODE_ID")) { p.crtc_mode = id; }
+        if (raw name_is(t, ARG + PROP_NAME, "ACTIVE")) { p.crtc_active = id; }
+        i = i + 1i64;
+    }
+    if (t.plane != 0i64) {
+        n = raw look_at_props(t, t.plane, OBJECT_PLANE);
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            int64:id = raw prop_at(t, i);
+            int64:at = ARG + PROP_NAME;
+            if (raw name_is(t, at, "FB_ID")) { p.fb = id; }
+            if (raw name_is(t, at, "CRTC_ID")) { p.crtc = id; }
+            if (raw name_is(t, at, "SRC_X")) { p.src_x = id; }
+            if (raw name_is(t, at, "SRC_Y")) { p.src_y = id; }
+            if (raw name_is(t, at, "SRC_W")) { p.src_w = id; }
+            if (raw name_is(t, at, "SRC_H")) { p.src_h = id; }
+            if (raw name_is(t, at, "CRTC_X")) { p.crtc_x = id; }
+            if (raw name_is(t, at, "CRTC_Y")) { p.crtc_y = id; }
+            if (raw name_is(t, at, "CRTC_W")) { p.crtc_w = id; }
+            if (raw name_is(t, at, "CRTC_H")) { p.crtc_h = id; }
+            if (raw name_is(t, at, "FB_DAMAGE_CLIPS")) { p.damage = id; }
+            if (raw name_is(t, at, "IN_FORMATS")) { p.in_formats = raw word(@t.desk, AT_VALUES + (8i64 * i), 8i64); }
+            i = i + 1i64;
+        }
+    }
+    t.props = p;
+    pass ((p.connector_crtc != 0i64) && (p.crtc_mode != 0i64) && (p.crtc_active != 0i64) && (p.fb != 0i64) && (p.crtc != 0i64) && (p.src_x != 0i64) && (p.src_y != 0i64) && (p.src_w != 0i64)
+          && (p.src_h != 0i64) && (p.crtc_x != 0i64) && (p.crtc_y != 0i64) && (p.crtc_w != 0i64) && (p.crtc_h != 0i64));
+};
+
+// --- Buffers
+
+func:drop_framebuffer<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:fb) never fails {
+    if (fb == 0i64) { pass NIL; }
+    // The newer call leaves the screen alone when it still shows this one
+    drop begin(t, 8i64);
+    drop set4(t, ARG, fb);
+    if (!(raw ask(t, DRM_CLOSEFB))) {
+        drop begin(t, 8i64);
+        drop set4(t, ARG, fb);
+        discard(raw ask(t, DRM_RMFB));
+    }
+    pass NIL;
+};
+
+func:free_buffers<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        DumbBuffer:b = t.buffers[i];
+        if (b.address != 0i64) { drop t.io.unmap(b.address, b.bytes); }
+        drop drop_framebuffer(t, b.fb);
+        if (b.handle != 0i64) {
+            drop begin(t, 8i64);
+            drop set4(t, ARG, b.handle);
+            discard(raw ask(t, DRM_DESTROY_DUMB));
+        }
+        t.buffers[i] = NO_BUFFER;
+        i = i + 1i64;
+    }
+    t.current = -1i64;
+    t.front = 0i64;
+    t.pending = 0i64;
+    pass NIL;
+};
+
+func:make_buffer<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:i) never fails {
+    int64:bytes = (raw layout_of(t.format)).bytes;
+    drop begin(t, DUMB_BYTES);
+    drop set4(t, ARG + DUMB_HEIGHT, t.height);
+    drop set4(t, ARG + DUMB_WIDTH, t.width);
+    drop set4(t, ARG + DUMB_BITS, 8i64 * bytes);
+    if (!(raw ask(t, DRM_CREATE_DUMB))) { pass false; }
+    DumbBuffer:b = NO_BUFFER;
+    b.handle = raw get4(t, ARG + DUMB_HANDLE);
+    b.pitch = raw get4(t, ARG + DUMB_PITCH);
+    int64:size = raw word(@t.desk, ARG + DUMB_SIZE, 8i64);
+    t.buffers[i] = b;                   // from here on it is given back with the others
+    // The kernel's numbers are used as they are, but only when all rows are inside of the memory
+    if (!(raw validate_scanout_geometry(t.width, t.height, bytes, b.pitch, 0i64, size))) { pass false; }
+    drop begin(t, MAPDUMB_BYTES);
+    drop set4(t, ARG + MAPDUMB_HANDLE, b.handle);
+    if (!(raw ask(t, DRM_MAP_DUMB))) { pass false; }
+    int64:address = raw t.io.map(raw word(@t.desk, ARG + MAPDUMB_OFFSET, 8i64), size);
+    if (address == KMS_REFUSED) { pass false; }
+    t.buffers[i].address = address;
+    t.buffers[i].bytes = size;
+    drop begin(t, FB_BYTES);
+    drop set4(t, ARG + FB_WIDTH, t.width);
+    drop set4(t, ARG + FB_HEIGHT, t.height);
+    drop set4(t, ARG + FB_FORMAT, is (t.format == PixelFormat.Rgb565) : FOURCC_RGB565 : FOURCC_XRGB8888);
+    drop set4(t, ARG + FB_HANDLES, b.handle);
+    drop set4(t, ARG + FB_PITCHES, b.pitch);
+    if (!(raw ask(t, DRM_ADDFB2))) { pass false; }
+    t.buffers[i].fb = raw get4(t, ARG + FB_ID);
+    pass (t.buffers[i].fb != 0i64);
+};
+
+func:drop_blob<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:blob) never fails {
+    if (blob == 0i64) { pass NIL; }
+    drop begin(t, 4i64);
+    drop set4(t, ARG, blob);
+    discard(raw ask(t, DRM_DESTROYPROPBLOB));
+    pass NIL;
+};
+
+pub func:make_blob<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:at, int64:bytes) never fails {
+    drop begin(t, NEWBLOB_BYTES);
+    drop set8(t, ARG + NEWBLOB_DATA, raw place(t, at));
+    drop set4(t, ARG + NEWBLOB_LENGTH, bytes);
+    pass (is (raw ask(t, DRM_CREATEPROPBLOB)) : raw get4(t, ARG + NEWBLOB_ID) : 0i64);
+};
+
+pub func:leave_blob<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:blob) never fails { drop drop_blob(t, blob); pass NIL; };
+
+// Another mode, by its place in t.modes. The next frame sets it, and is drawn as a whole.
+pub func:fb_drm_set_mode<T: KmsIo> = bool(DrmKmsTarget<T>->:t, int64:index) never fails {
+    if ((index < 0i64) || (index >= t.modes.count)) { pass false; }
+    DrmMode:m = t.modes[index];
+    int64:i = 0i64;
+    if ((m.width != t.width) || (m.height != t.height) || (t.buffers[0i64].fb == 0i64)) {
+        drop free_buffers(t);
+        t.width = m.width;
+        t.height = m.height;
+        int64:n = is (t.options.buffers >= 3i64) : 3i64 : 2i64;
+        while (i < n) decreases (n - i) {
+            if (!(raw make_buffer(t, i))) {
+                drop free_buffers(t);
+                t.width = 0i64;
+                t.height = 0i64;
+                t.fault = DrmFault.NoMemory;
+                pass false;
+            }
+            i = i + 1i64;
+        }
+    }
+    i = 0i64;
+    while (i < MODE_BYTES) decreases (MODE_BYTES - i) { drop put_word(@t.desk, AT_MODE + i, 1i64, m.bytes[i] => int64); i = i + 1i64; }
+    drop drop_blob(t, t.mode_blob);
+    t.mode_blob = is (t.modern) : raw make_blob(t, AT_MODE, MODE_BYTES) : 0i64;
+    if (t.mode_blob == 0i64) { t.modern = false; }
+    drop forget_buffers(t);
+    pass true;
+};
+
+// Nothing is known of what is on the screen.
+pub func:forget_buffers<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { t.buffers[i].drawn = 0i64; i = i + 1i64; }
+    t.current = -1i64;
+    t.front = 0i64;
+    t.pending = 0i64;
+    t.fresh = true;
+    pass NIL;
+};
+
+// --- Beginning and end
+
+// The device behind `io`, which is kept until fb_drm_close. When something is missing, `fault` says what, the width is 0, and everything is as it was before.
+pub func:fb_open_drm_kms_on<T: KmsIo> = DrmKmsTarget<T>(move T:io, DrmOptions:options) never fails {
+    DrmKmsTarget<T>:t = DrmKmsTarget{
+        io: move(io), desk: raw desk(DESK_BYTES), fault: DrmFault.None, options: options, width: 0i64, height: 0i64, format: options.format, modern: false, has_modifiers: false, can_dirty: true,
+        mastered: false, connector: 0i64, crtc: 0i64, plane: 0i64, props: NO_PROPS, modes: raw list_init::<DrmMode>(1i64), mm_width: 0i64, mm_height: 0i64, mode_blob: 0i64, buffers: [], frames: 0i64,
+        current: -1i64, front: 0i64, pending: 0i64, serial: 0i64, fresh: true, connected: false, paused: false, showed: false };
+    DrmFault:f = raw set_up(@t);
+    if (f != DrmFault.None) {
+        drop fb_drm_close(@t);
+        t.fault = f;
+    }
+    pass t;
+};
+
+func:set_up<T: KmsIo> = DrmFault(DrmKmsTarget<T>->:t) never fails {
+    if ((raw t.io.number()) < 0i64) { pass DrmFault.NoDevice; }
+    if (t.desk.bytes == 0i64) { pass DrmFault.NoMemory; }
+    if ((t.format != PixelFormat.Xrgb8888) && (t.format != PixelFormat.Rgb565)) { pass DrmFault.BadMode; }
+    if (!(raw has_cap(t, CAP_DUMB_BUFFER))) { pass DrmFault.NoDevice; }
+    if (t.options.take_master) { t.mastered = raw ask(t, DRM_SET_MASTER); }
+    t.has_modifiers = raw has_cap(t, CAP_ADDFB2_MODIFIERS);
+    bool:planes = raw wants_cap(t, CLIENT_UNIVERSAL_PLANES);
+    t.modern = planes && (!t.options.legacy);
+    if (t.modern) { t.modern = raw wants_cap(t, CLIENT_ATOMIC); }
+    Counts:c = raw look_around(t);
+    // The connector
+    Output:o = Output{ ok: false, connected: false, modes: 0i64, encoder: 0i64, encoders: 0i64, mm_width: 0i64, mm_height: 0i64 };
+    int64:i = 0i64;
+    while ((i < c.connectors) && (t.connector == 0i64)) decreases (c.connectors - i) {
+        int64:id = raw get4(t, AT_CONNECTORS + (4i64 * i));
+        if ((t.options.connector == 0i64) || (t.options.connector == id)) {
+            o = raw look_at_connector(t, id, true);
+            if (o.connected && (o.modes > 0i64)) { t.connector = id; }
+        }
+        i = i + 1i64;
+    }
+    if (t.connector == 0i64) { pass DrmFault.NoOutput; }
+    t.connected = true;
+    t.mm_width = o.mm_width;
+    t.mm_height = o.mm_height;
+    discard(raw take_modes(t, o));
+    int64:mode = raw best_mode(t);
+    if (mode < 0i64) { pass DrmFault.BadMode; }
+    t.crtc = raw find_crtc(t, c, o);
+    if (t.crtc == 0i64) { pass DrmFault.NoCrtc; }
+    // What it shows now
+    drop begin(t, CRTC_BYTES);
+    drop set4(t, ARG + CRTC_ID, t.crtc);
+    if (raw ask(t, DRM_GETCRTC)) {
+        i = 0i64;
+        while (i < CRTC_BYTES) decreases (CRTC_BYTES - i) { drop put_word(@t.desk, AT_BEFORE + i, 1i64, raw word(@t.desk, ARG + i, 1i64)); i = i + 1i64; }
+    }
+    drop set4(t, AT_CONNECTOR, t.connector);
+    if (planes) {
+        t.plane = raw find_plane(t, raw number_of_crtc(t, t.crtc, c.crtcs));
+        bool:all = raw find_props(t);
+        if (t.plane == 0i64) { all = false; }
+        t.modern = t.modern && all;
+    }
+    if (!(raw fb_drm_set_mode(t, mode))) { pass DrmFault.NoMemory; }
+    pass DrmFault.None;
+};
+
+// Puts the mode and the picture back that were there before, and gives everything back that was taken. The target can't be used any more.
+pub func:fb_drm_close<T: KmsIo> = NIL(DrmKmsTarget<T>->:t) never fails {
+    if ((t.desk.bytes > 0i64) && ((raw t.io.number()) >= 0i64)) {
+        // Whoever has the screen now keeps it; when nobody does, it is put back
+        if (t.paused && t.mastered && t.showed) {
+            drop begin(t, 8i64);
+            if (raw ask(t, DRM_SET_MASTER)) { t.paused = false; }
+        }
+        if (t.showed && (!t.paused)) {
+            // Its list of connectors is the one that was used here, and is left out when nothing was shown
+            bool:was_on = (((raw get4(t, AT_BEFORE + CRTC_VALID)) != 0i64) && ((raw get4(t, AT_BEFORE + CRTC_FB)) != 0i64));
+            int64:i = 0i64;
+            drop begin(t, CRTC_BYTES);
+            while (was_on && (i < CRTC_BYTES)) decreases (CRTC_BYTES - i) { drop put_word(@t.desk, ARG + i, 1i64, raw word(@t.desk, AT_BEFORE + i, 1i64)); i = i + 1i64; }
+            drop set8(t, ARG + CRTC_CONNECTORS, is (was_on) : raw place(t, AT_CONNECTOR) : 0i64);
+            drop set4(t, ARG + CRTC_CONNECTOR_COUNT, is (was_on) : 1i64 : 0i64);
+            drop set4(t, ARG + CRTC_ID, t.crtc);
+            discard(raw ask(t, DRM_SETCRTC));
+        }
+        drop drop_blob(t, t.mode_blob);
+        t.mode_blob = 0i64;
+        drop free_buffers(t);
+        if (t.mastered && (!t.paused)) { drop begin(t, 8i64); discard(raw ask(t, DRM_DROP_MASTER)); }
+    }
+    t.mastered = false;
+    t.showed = false;
+    t.width = 0i64;
+    t.height = 0i64;
+    t.connected = false;
+    drop leave_desk(@t.desk);
+    drop t.io.hang_up();
+    pass NIL;
+};
+
+// A device by its path, which ends with a 0: "/dev/dri/card0".
+pub func:fb_open_drm_kms = DrmKmsTarget<SysKms>(uint8[]:path, DrmOptions:options) never fails { pass (raw fb_open_drm_kms_on(raw sys_open(path), options)); };
+
+// One that logind has opened (TakeDevice). It says who is master, and closes the file.
+pub func:fb_open_drm_kms_from_fd = DrmKmsTarget<SysKms>(int64:handle, DrmOptions:options) never fails {
+    DrmOptions:o = options;
+    o.take_master = false;
+    pass (raw fb_open_drm_kms_on(raw sys_from(handle), o));
+};
+
+// --- Screens that come and go
+
+#[derive(Copy)]
+pub enum:OutputChange = { Unchanged; ModesChanged; Disconnected; Connected; };
+
+// Asks the screen again, when the system has said that something is different. When there is one again, it gets the mode that suits best, and the next frame is a whole one. When it can do
+// other things than before, t.modes says what; as long as it can do what is set, that stays.
+pub func:fb_drm_rescan_outputs<T: KmsIo> = OutputChange(DrmKmsTarget<T>->:t) never fails {
+    if (t.connector == 0i64) { pass OutputChange.Unchanged; }
+    DrmMode:now = raw read_mode(@t.desk, AT_MODE);
+    Output:o = raw look_at_connector(t, t.connector, true);
+    bool:there = (o.ok && o.connected && (o.modes > 0i64));
+    if (!there) {
+        if (!t.connected) { pass OutputChange.Unchanged; }
+        t.connected = false;
+        drop forget_buffers(t);
+        pass OutputChange.Disconnected;
+    }
+    bool:others = raw take_modes(t, o);
+    bool:back = (!t.connected);
+    if ((!others) && (!back)) { pass OutputChange.Unchanged; }
+    t.connected = true;
+    t.mm_width = o.mm_width;
+    t.mm_height = o.mm_height;
+    bool:still = false;
+    int64:i = 0i64;
+    while (i < t.modes.count) decreases (t.modes.count - i) { if (raw same_mode(now, t.modes[i])) { still = true; } i = i + 1i64; }
+    if (back || (!still)) { discard(raw fb_drm_set_mode(t, raw best_mode(t))); }
+    pass (is (back) : OutputChange.Connected : OutputChange.ModesChanged);
+};
+
+// --- Pictures that somebody else has rendered
+
+#[derive(Copy)]
+pub struct:DrmFormat = { int64:fourcc; int64:modifier; };
+
+// What the plane can show: each format with each of its modifiers, or with the plain one (0) when the card doesn't tell.
+pub func:fb_drm_scanout_formats<T: KmsIo> = int64(DrmKmsTarget<T>->:t, List<DrmFormat>->:out) never fails {
+    int64:before = out.count;
+    if (t.plane == 0i64) { pass 0i64; }
+    int64:i = 0i64;
+    if (t.props.in_formats != 0i64) {
+        // How long it is, and then the thing itself
+        drop begin(t, BLOB_BYTES);
+        drop set4(t, ARG + BLOB_ID, t.props.in_formats);
+        int64:n = 0i64;
+        if (raw ask(t, DRM_GETPROPBLOB)) { n = raw get4(t, ARG + BLOB_LENGTH); }
+        if ((n >= INFORMATS_BYTES) && (n <= BLOB_ROOM)) {
+            drop begin(t, BLOB_BYTES);
+            drop set4(t, ARG + BLOB_ID, t.props.in_formats);
+            drop set4(t, ARG + BLOB_LENGTH, n);
+            drop set8(t, ARG + BLOB_DATA, raw place(t, AT_BLOB));
+            if (raw ask(t, DRM_GETPROPBLOB)) {
+                int64:formats = raw get4(t, AT_BLOB + INFORMATS_COUNT);
+                int64:first = raw get4(t, AT_BLOB + INFORMATS_AT);
+                int64:modifiers = raw get4(t, AT_BLOB + INFORMATS_MODIFIER_COUNT);
+                int64:second = raw get4(t, AT_BLOB + INFORMATS_MODIFIERS_AT);
+                if ((formats <= n / 4i64) && (first <= n - (4i64 * formats)) && (modifiers <= n / MODIFIER_BYTES) && (second <= n - (MODIFIER_BYTES * modifiers))) {
+                    while (i < modifiers) decreases (modifiers - i) {
+                        int64:at = AT_BLOB + second + (MODIFIER_BYTES * i);
+                        int64:bits = raw word(@t.desk, at + MODIFIER_FORMATS, 8i64);
+                        int64:from = raw get4(t, at + MODIFIER_FIRST);
+                        int64:k = 0i64;
+                        while (k < 64i64) decreases (64i64 - k) {
+                            if ((((bits >> k) & 1i64) == 1i64) && (from + k < formats)) {
+                                drop list_push(out, DrmFormat{ fourcc: raw get4(t, AT_BLOB + first + (4i64 * (from + k))), modifier: raw word(@t.desk, at + MODIFIER_VALUE, 8i64) });
+                            }
+                            k = k + 1i64;
+                        }
+                        i = i + 1i64;
+                    }
+                    pass out.count - before;
+                }
+            }
+        }
+    }
+    drop begin(t, PLANE_BYTES);
+    drop set4(t, ARG + PLANE_ID, t.plane);
+    drop set4(t, ARG + PLANE_FORMAT_COUNT, MOST_FORMATS);
+    drop set8(t, ARG + PLANE_FORMATS, raw place(t, AT_FORMATS));
+    if (!(raw ask(t, DRM_GETPLANE))) { pass 0i64; }
+    int64:n = raw get4(t, ARG + PLANE_FORMAT_COUNT);
+    if (n > MOST_FORMATS) { pass 0i64; }
+    while (i < n) decreases (n - i) { drop list_push(out, DrmFormat{ fourcc: raw get4(t, AT_FORMATS + (4i64 * i)), modifier: 0i64 }); i = i + 1i64; }
+    pass n;
+};
+
+// A framebuffer from the file of a DMA-BUF that somebody else renders into, which the caller may close then: up to four parts of it, those with a pitch. 0 when the kernel doesn't take it.
+pub func:fb_drm_import_dmabuf<T: KmsIo> = int64(DrmKmsTarget<T>->:t, int64:file, int64:fourcc, int64:modifier, int64:width, int64:height, int64[4]:offset, int64[4]:pitch) never fails {
+    if ((width < 1i64) || (height < 1i64) || (width > MOST_SIDE) || (height > MOST_SIDE)) { pass 0i64; }
+    if ((modifier != 0i64) && (!t.has_modifiers)) { pass 0i64; }
+    drop begin(t, PRIME_BYTES);
+    drop set4(t, ARG + PRIME_FILE, file);
+    if (!(raw ask(t, DRM_PRIME_FD_TO_HANDLE))) { pass 0i64; }
+    int64:handle = raw get4(t, ARG + PRIME_HANDLE);
+    drop begin(t, FB_BYTES);
+    drop set4(t, ARG + FB_WIDTH, width);
+    drop set4(t, ARG + FB_HEIGHT, height);
+    drop set4(t, ARG + FB_FORMAT, fourcc);
+    drop set4(t, ARG + FB_FLAGS, is (t.has_modifiers) : FB_HAS_MODIFIERS : 0i64);
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        if (pitch[i] > 0i64) {
+            drop set4(t, ARG + FB_HANDLES + (4i64 * i), handle);
+            drop set4(t, ARG + FB_PITCHES + (4i64 * i), pitch[i]);
+            drop set4(t, ARG + FB_OFFSETS + (4i64 * i), offset[i]);
+            if (t.has_modifiers) { drop set8(t, ARG + FB_MODIFIERS + (8i64 * i), modifier); }
+        }
+        i = i + 1i64;
+    }
+    int64:fb = is (raw ask(t, DRM_ADDFB2)) : raw get4(t, ARG + FB_ID) : 0i64;
+    // The framebuffer has its own hold on the memory
+    drop begin(t, 8i64);
+    drop set4(t, ARG, handle);
+    discard(raw ask(t, DRM_GEM_CLOSE));
+    pass fb;
+};
+
+// Gives such a framebuffer back. That is the caller's business, and has to be done before the target is closed.
+pub func:fb_drm_remove_imported<T: KmsIo> = NIL(DrmKmsTarget<T>->:t, int64:fb) never fails { drop drop_framebuffer(t, fb); pass NIL; };

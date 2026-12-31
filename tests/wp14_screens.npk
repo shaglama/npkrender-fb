@@ -1,0 +1,154 @@
+mod:wp14_screens;
+
+use "../src/backends/kms_io.npk".*;
+use "../src/backends/linux_drm_atomic_flip.npk".*;
+use "../src/backends/linux_drm_kms.npk".*;
+use "../src/contracts/fb_target.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/damage/dirty_region.npk".*;
+use "./batch.npk".*;
+use "./kms_mock.npk".*;
+use "./player.npk".*;
+use "./words.npk".*;
+
+func:number_of_fault = int64(DrmFault:f) pure never fails {
+    pick (f) {
+        (DrmFault.None) { pass 0i64; }, (DrmFault.NoDevice) { pass 1i64; }, (DrmFault.NoOutput) { pass 2i64; }, (DrmFault.NoCrtc) { pass 3i64; }, (DrmFault.NoMemory) { pass 4i64; },
+        (DrmFault.BadMode) { pass 5i64; }
+    }
+};
+
+func:number_of_change = int64(OutputChange:c) pure never fails {
+    pick (c) { (OutputChange.Unchanged) { pass 0i64; }, (OutputChange.ModesChanged) { pass 1i64; }, (OutputChange.Disconnected) { pass 2i64; }, (OutputChange.Connected) { pass 3i64; } }
+};
+
+func:number_if = int64(bool:b, int64:n) pure never fails { pass (is (b) : n : 0i64); };
+
+impl:DrmKmsTarget<KmsMock>:Watched = {
+    // What is on the screen, if it is something of the program
+    func:picture = NIL(DrmKmsTarget<KmsMock>->:self, Out->:o) never fails {
+        OnScreen:s = raw on_screen(@self.io);
+        if (s.address == 0i64) { pass NIL; }
+        int64:w = self.io.mode_width * s.bytes_of_pixel;
+        int64:h = self.io.mode_height;
+        fixed uint8[]:m = #wild_slice<uint8>(#wild_ptr<uint8>(s.address), ((h - 1i64) * s.pitch) + w);
+        int64:y = 0i64;
+        while (y < h) decreases (h - y) { drop put_text(o, m[(y * s.pitch)...((y * s.pitch) + w)]); y = y + 1i64; }
+        pass NIL;
+    };
+    func:resize = bool(DrmKmsTarget<KmsMock>->:_~self, int64:_~width, int64:_~height) never fails { pass false; };
+    func:tell = int64(DrmKmsTarget<KmsMock>->:self, int64:what, int64:a, int64:b) never fails {
+        pick (what) {
+            (1i64)  { drop next_picture(@self.io); pass 0i64; },
+            (2i64)  { pass (raw fb_drm_dispatch_events(self)); },
+            (3i64)  { drop fb_drm_pause(self); pass 0i64; },
+            (4i64)  { drop fb_drm_resume(self); pass 0i64; },
+            (5i64)  { pass (raw number_of_change(raw fb_drm_rescan_outputs(self))); },
+            (6i64)  { self.io.plugged = (a != 0i64); pass 0i64; },
+            (7i64)  { self.io.modes_now = a; pass 0i64; },
+            (8i64)  { drop fb_drm_close(self); pass 0i64; },
+            (9i64)  { self.io.refuse_in = a; pass 0i64; },
+            (10i64) { pass is (self.io.faults == 0i64) : 0i64 : (self.io.faults * 1000i64) + self.io.last_fault; },
+            (11i64) { pass (raw count_calls(@self.io, a)); },
+            (12i64) { pass (self.io.things.count * 100i64) + self.io.mapped; },
+            (13i64) { pass (raw number_if(self.io.fb == 900i64, 1i64)) + (raw number_if(self.io.master, 2i64)) + (raw number_if(self.io.lit == 1i64, 4i64)) + (raw number_if(self.io.mode_width == 720i64, 8i64)); },
+            (14i64) { pass (raw number_if(raw fb_drm_set_mode(self, a), 1i64)); },
+            (15i64) {
+                int64[4]:offset = [0i64, 5000i64, 0i64, 0i64];
+                int64[4]:pitch = [4i64 * self.width, 0i64, 0i64, 0i64];
+                pass (raw fb_drm_import_dmabuf(self, a, FOURCC_XRGB8888, b, self.width, self.height, offset, pitch));
+            },
+            (16i64) {
+                List<DrmFormat>:f = raw list_init::<DrmFormat>(4i64);
+                int64:n = raw fb_drm_scanout_formats(self, @f);
+                pass (is (a < n) : (is (b == 0i64) : f[a].fourcc : f[a].modifier) : n);
+            },
+            (17i64) { self.io.somebody = (a != 0i64); pass 0i64; },
+            (18i64) { pass (raw number_of_fault(self.fault)); },
+            (19i64) { pass (raw number_if(self.modern, 1i64)); },
+            (20i64) { pass (is (a < 0i64) : self.io.damage.count / 4i64 : self.io.damage[a]); },
+            (21i64) {
+                // The picture of somebody else, whose framebuffer has the number a
+                DirtyRegion:d = raw dirty_region(self.width, self.height);
+                drop damage_everything(@d);
+                pass (raw number_of_outcome(raw fb_drm_present_imported(self, a, @d)));
+            },
+            (22i64) { pass self.modes.count; },
+            (23i64) { pass self.modes[a].width + (10000i64 * self.modes[a].height) + (100000000i64 * self.modes[a].refresh) + (raw number_if(self.modes[a].preferred, 100000000000i64)); },
+            (24i64) { pass (raw number_if(self.connector == 32i64, 1i64)) + (raw number_if(self.crtc == 42i64, 2i64)) + (raw number_if(self.plane == 63i64, 4i64)) + (raw number_if(self.mm_width == 344i64, 8i64)); },
+            (25i64) { drop fb_drm_remove_imported(self, a); pass 0i64; },
+            (26i64) { pass self.io.log.count; },
+            (27i64) { pass (raw number_if(self.pending != 0i64, 1i64)); },
+            (*)     { pass self.io.tests; }
+        }
+    };
+};
+
+// The case: the size of the screen, what its kernel lacks, and as bits whether the frame is kept (1), three buffers are wanted (2), 16 bits for a pixel (4), the old calls (8); a mode by its width
+// and height when n[4] isn't 0, with the refresh rate n[5]. Then a script. A width of 0: the calls of the system itself, for files that are no screens.
+func:no_screens = NIL() never fails {
+    uint8[10]:nothing = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
+    DrmKmsTarget<SysKms>:t = raw fb_open_drm_kms(nothing[0i64...10i64], DEFAULT_DRM_OPTIONS);
+    DrmKmsTarget<SysKms>:u = raw fb_open_drm_kms(nothing[0i64...9i64], DEFAULT_DRM_OPTIONS);
+    DrmKmsTarget<SysKms>:v = raw fb_open_drm_kms_from_fd(-5i64, DEFAULT_DRM_OPTIONS);
+    DrmKmsTarget<SysKms>:w = raw fb_open_drm_kms_from_fd(0i64, DEFAULT_DRM_OPTIONS);
+    uint8[1]:none = [];
+    drop answer(raw number_of_fault(t.fault), raw number_of_fault(u.fault), raw number_of_fault(v.fault), raw number_of_fault(w.fault), none[0i64...0i64]);
+    pass NIL;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        DrmOptions:p = DEFAULT_DRM_OPTIONS;
+        int64:how = c.n[3i64];
+        if ((how & 2i64) != 0i64) { p.buffers = 3i64; }
+        if ((how & 4i64) != 0i64) { p.format = PixelFormat.Rgb565; }
+        if ((how & 8i64) != 0i64) { p.legacy = true; }
+        if ((c.n[2i64] & LOGIND) != 0i64) { p.take_master = false; }
+        if (c.n[4i64] != 0i64) { p.width = c.n[4i64] >> 32i64; p.height = c.n[4i64] & 65535i64; p.refresh = c.n[5i64]; }
+        if (c.n[0i64] == 0i64) {
+            drop no_screens();
+            at = c.to;
+            continue;
+        }
+        KmsMock:m = raw kms_mock(c.n[0i64], c.n[1i64], c.n[2i64] & 65535i64);
+        m.refuse_in = c.n[2i64] >> 16i64;           // a call while it is opened
+        DrmKmsTarget<KmsMock>:t = raw fb_open_drm_kms_on(move(m), p);
+        drop play(@t, (how & 1i64) != 0i64, b[0i64...c.to], c.from, @o);
+        drop fb_drm_close(@t);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
