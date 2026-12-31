@@ -10,17 +10,13 @@ import struct
 import suite            # says where numpy is
 import numpy as np
 
+from reference import LAYOUTS, OTHERS, expected
 from suite import Program, enum
 
 program = Program(Path(__file__).with_suffix(".npk"))
 rng = random.Random(10)
 nprng = np.random.default_rng(10)
 FORMATS = enum("PixelFormat", "contracts/pixel_scanout.npk")
-LAYOUTS = {"Bgra8Premul": (4, 16, 8, 8, 8, 0, 8, 24, 8), "Xrgb8888": (4, 16, 8, 8, 8, 0, 8, 24, 0), "Argb8888": (4, 16, 8, 8, 8, 0, 8, 24, 8), "Abgr8888": (4, 0, 8, 8, 8, 16, 8, 24, 8),
-           "Xbgr8888": (4, 0, 8, 8, 8, 16, 8, 24, 0), "Bgr888": (3, 16, 8, 8, 8, 0, 8, 0, 0), "Rgb888": (3, 0, 8, 8, 8, 16, 8, 0, 0), "Rgb565": (2, 11, 5, 5, 6, 0, 5, 0, 0)}
-OTHERS = [(4, 20, 10, 10, 10, 0, 10, 30, 2), (4, 0, 10, 10, 10, 20, 10, 0, 0), (2, 10, 5, 5, 5, 0, 5, 15, 1), (2, 8, 4, 4, 4, 0, 4, 12, 4), (4, 24, 8, 16, 8, 8, 8, 0, 8), (3, 16, 8, 8, 8, 0, 8, 0, 0),
-          (2, 0, 16, 0, 16, 0, 16, 0, 0), (4, 16, 8, 8, 8, 0, 8, 24, 8), (2, 0, 5, 5, 6, 11, 5, 0, 0), (4, 0, 0, 0, 0, 0, 0, 0, 0)]
-BAYER = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]])
 
 
 def case(fmt: str, layout: tuple, size: tuple, pitch: int, offset: int, room: int, pixels: np.ndarray, at: tuple, fill: int, stride: int | None = None) -> tuple:
@@ -29,27 +25,6 @@ def case(fmt: str, layout: tuple, size: tuple, pitch: int, offset: int, room: in
     padded = np.zeros((h, stride), np.uint32)
     padded[:, :w] = pixels
     return (0, struct.pack("<24q", FORMATS.index(fmt), *layout, *size, pitch, offset, room, stride, w, h, *at, fill, 0, 0, 0) + padded.astype("<u4").tobytes())
-
-
-def expected(fmt: str, layout: tuple, pixels: np.ndarray, at: tuple) -> np.ndarray:
-    """The bytes of every pixel"""
-    h, w = pixels.shape
-    y, x = np.mgrid[at[1]:at[1] + h, at[0]:at[0] + w]
-    p = pixels.astype(np.uint64)
-    size, *fields = layout
-    word = np.zeros((h, w), np.uint64)
-    for k, shift in enumerate((16, 8, 0, 24)):
-        place, bits = fields[2 * k:2 * k + 2]
-        v = (p >> np.uint64(shift) & np.uint64(255)).astype(np.int64)
-        most = (1 << bits) - 1
-        if bits < 8 and k < 3:
-            v = (v * most * 16 + BAYER[y & 3, x & 3] * 255 + 127) // 4080
-        else:                       # rounded, but alpha with few bits is only full when it is
-            v = (v * most * 16 + (2040 if bits >= 8 else 127)) // 4080
-        word |= (v << place).astype(np.uint64)
-    if fmt in ("Xrgb8888", "Xbgr8888"):
-        word |= np.uint64(0xFF000000)
-    return np.stack([(word >> np.uint64(8 * i) & np.uint64(255)).astype(np.uint8) for i in range(size)], axis=-1)
 
 
 def some_pixels(w: int, h: int) -> np.ndarray:

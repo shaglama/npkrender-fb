@@ -1,0 +1,59 @@
+mod:cursor_overlay_fb;
+
+// A pointer for screens that have none of their own. It is put onto the rows that go to the target, and never into the frame that is kept, so that nothing has to be drawn again where it was.
+use "../contracts/primitives_fb.npk".*;
+use "../kernels/gradient_blend_simd.npk".{src_over};
+
+pub fixed int64:MOST_CURSOR_SIDE = 256i64;
+
+pub struct:SoftCursor = {
+    bool:shown;
+    int64:x; int64:y;               // where it points to
+    int64:hot_x; int64:hot_y;       // the pixel of its picture that points
+    int64:width; int64:height;
+    List<uint32>:pixels;            // multiplied by alpha
+};
+
+pub func:soft_cursor = SoftCursor() never fails {
+    pass SoftCursor{ shown: false, x: 0i64, y: 0i64, hot_x: 0i64, hot_y: 0i64, width: 0i64, height: 0i64, pixels: raw list_init::<uint32>(1i64) };
+};
+
+// Another picture, of width * height pixels. False when that is too large, or a colour is larger than its alpha: then nothing changes.
+pub func:set_cursor_picture = bool(SoftCursor->:c, fixed uint32[]:pixels, int64:width, int64:height, int64:hot_x, int64:hot_y) never fails {
+    if ((width < 0i64) || (height < 0i64) || (width > MOST_CURSOR_SIDE) || (height > MOST_CURSOR_SIDE)) { pass false; }
+    if ((pixels.len != width * height) || (hot_x < 0i64) || (hot_y < 0i64) || (hot_x > width) || (hot_y > height)) { pass false; }
+    int64:i = 0i64;
+    while (i < pixels.len) decreases (pixels.len - i) {
+        if (!(raw is_premultiplied(pixels[i]))) { pass false; }
+        i = i + 1i64;
+    }
+    drop list_clear(@c.pixels);
+    i = 0i64;
+    while (i < pixels.len) decreases (pixels.len - i) { drop list_push(@c.pixels, pixels[i]); i = i + 1i64; }
+    c.width = width;
+    c.height = height;
+    c.hot_x = hot_x;
+    c.hot_y = hot_y;
+    pass true;
+};
+
+// The pixels that it is on, which may lie outside of the target.
+pub func:cursor_box = RectPx(SoftCursor->:c) never fails {
+    if ((!c.shown) || (c.width == 0i64) || (c.height == 0i64)) { pass NO_PIXELS; }
+    int64:x = c.x - c.hot_x;
+    int64:y = c.y - c.hot_y;
+    pass RectPx{ x0: x, y0: y, x1: x + c.width, y1: y + c.height };
+};
+
+// Puts it onto a row of pixels that begins at (x0, y).
+pub func:blend_cursor_row = NIL(SoftCursor->:c, int64:x0, int64:y, uint32[]:d) never fails {
+    RectPx:q = raw common_pixels(raw cursor_box(c), RectPx{ x0: x0, y0: y, x1: x0 + d.len, y1: y + 1i64 });
+    if (raw pixels_are_empty(q)) { pass NIL; }
+    int64:from = ((y - (c.y - c.hot_y)) * c.width) - (c.x - c.hot_x);
+    int64:x = q.x0;
+    while (x < q.x1) decreases (q.x1 - x) {
+        d[x - x0] = raw src_over(d[x - x0], c.pixels[from + x]);
+        x = x + 1i64;
+    }
+    pass NIL;
+};

@@ -10,76 +10,16 @@ import struct
 import suite            # says where numpy is
 import numpy as np
 
+from reference import CLOSE, CUBIC, LINE, MOVE, QUAD, Shape, by_rule, lines, summed
 from suite import Program, spread
 
 program = Program(Path(__file__).with_suffix(".npk"))
 rng = random.Random(9)
-MOVE, LINE, QUAD, CLOSE, CUBIC = range(5)
-Shape = list[tuple]             # commands with their points, in pixels
 
 
 def packed(path: Shape) -> bytes:
     values = [v for command, *points in path for v in (command, *(round(64 * p) if abs(p) < 1e15 else int(p) for p in points))]
     return struct.pack(f"<{len(values)}q", *values)
-
-
-def lines(path: Shape) -> list[np.ndarray]:
-    """Closed polygons with many corners on every curve, from the points as they are packed"""
-    out, points = [], []
-    q = lambda v: max(-262144, min(262144, round(64 * v) / 64))
-    for command, *p in path:
-        p = [(q(p[i]), q(p[i + 1])) for i in range(0, len(p), 2)]
-        if command == MOVE:
-            out.append(points)
-            points = [p[0]]
-        elif command == CLOSE:
-            points.append(points[0])
-        elif command == LINE:
-            points.append(p[0])
-        else:
-            a, *rest = (np.array(v) for v in (points[-1], *p))
-            around = [a, *rest]
-            bend = max(np.abs(u - 2 * v + w).sum() for u, v, w in zip(around, around[1:], around[2:]))
-            t = np.linspace(0, 1, 2 + int(min(6000, 25 * math.sqrt(bend))))[1:, None]       # within 1/800 of a pixel
-            curve = (1 - t) ** 2 * a + 2 * t * (1 - t) * rest[0] + t * t * rest[1] if command == QUAD else \
-                (1 - t) ** 3 * a + 3 * t * (1 - t) ** 2 * rest[0] + 3 * t * t * (1 - t) * rest[1] + t ** 3 * rest[2]
-            points += [tuple(v) for v in curve]
-    out.append(points)
-    return [np.array(v + [v[0]], dtype=float) for v in out if len(v) > 1]
-
-
-def summed(polygons: list[np.ndarray], x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
-    """The sum of the signed areas to the right of every line in every pixel"""
-    w, h = x1 - x0, y1 - y0
-    total = np.zeros((h, w + 1))
-    for p in polygons:
-        a, b = p[:-1] - (x0, y0), p[1:] - (x0, y0)
-        seen = (a[:, 1] != b[:, 1]) & (np.maximum(a[:, 1], b[:, 1]) > 0) & (np.minimum(a[:, 1], b[:, 1]) < h) & (np.minimum(a[:, 0], b[:, 0]) < w)
-        for (ax, ay), (bx, by) in zip(a[seen], b[seen]):
-            slope = (bx - ax) / (by - ay)
-            sign = 1 if by > ay else -1
-            top, bottom = max(min(ay, by), 0), min(max(ay, by), h)
-            rows = np.arange(math.floor(top), math.ceil(bottom))
-            u, v = np.maximum(rows, top), np.minimum(rows + 1, bottom)
-            for row, s, t in zip(rows, u, v):
-                # Every column that the part of the line in this row goes through
-                xs, xt = ax + (s - ay) * slope, ax + (t - ay) * slope
-                low, high = min(xs, xt), max(xs, xt)
-                columns = np.arange(max(math.floor(low), 0), min(math.floor(high) + 1, w))
-                if low < 0:         # what is to the left covers the whole row
-                    part = 1 if high <= 0 else -low / (high - low)
-                    total[row, 0] += sign * (t - s) * part
-                for c in columns:
-                    p0, p1 = max(low, c), min(high, c + 1)
-                    height = (t - s) * ((p1 - p0) / (high - low) if high > low else 1)
-                    total[row, c] += sign * height * (c + 1 - (p0 + p1) / 2)
-                    total[row, c + 1] += sign * height * ((p0 + p1) / 2 - c)
-    return np.cumsum(total, axis=1)[:, :w]
-
-
-def by_rule(area: np.ndarray, even_odd: bool) -> np.ndarray:
-    v = np.abs(area)
-    return 255 * (1 - np.abs(v % 2 - 1) if even_odd else np.minimum(v, 1))
 
 
 def ask(jobs: list[tuple], both: bool = True) -> list[tuple]:

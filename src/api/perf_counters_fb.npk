@@ -1,0 +1,29 @@
+mod:perf_counters_fb;
+
+// What frames cost: the numbers of the last one, with which a caller may decide to ask for less.
+#[derive(Copy)]
+pub struct:FbCounters = {
+    int64:frames;                       // drawn, since the beginning
+    int64:dirty_tiles_rendered;
+    int64:tiles_culled_opaque;          // commands left out in tiles that they touch, because something opaque is in front of them
+    int64:tiles_copied;                 // to the target
+    int64:scanout_bytes_streamed;
+    int64:blurred_pixels;               // for which something behind a layer was blurred
+    int64:missing_pages;                // commands that drew nothing because their page is gone
+    int64:raster_ns;                    // drawing, with everything before it
+    int64:present_ns;                   // from asking for a buffer to showing it
+};
+
+pub fixed FbCounters:NO_COUNTS = FbCounters{ frames: 0i64, dirty_tiles_rendered: 0i64, tiles_culled_opaque: 0i64, tiles_copied: 0i64, scanout_bytes_streamed: 0i64, blurred_pixels: 0i64,
+                                             missing_pages: 0i64, raster_ns: 0i64, present_ns: 0i64 };
+
+fixed int64:SYS_CLOCK_GETTIME = 228i64;
+fixed int64:CLOCK_MONOTONIC = 1i64;
+
+// Nanoseconds since some time in the past, or 0 when there is no clock.
+pub func:now_ns = int64() never fails {
+    int64[2]:t = [];
+    Result<int64>:r = sys(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, t[0i64...2i64].ptr);
+    if (r.is_error) { pass 0i64; }
+    pass (t[0i64] * 1000000000i64) + t[1i64];
+};

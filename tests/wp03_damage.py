@@ -173,6 +173,10 @@ def expected(w: int, h: int, damage: list, scene: Scene) -> tuple[list[list[int]
     clips, stack, mates = [], [], {}
     for i, c in enumerate(scene.cmds):
         clip = both(c.clip, clips[stack[-1]]) if stack else c.clip
+        if c.kind == "PushMask":            # is needed wherever its layer is, and only what is in it is cut
+            clip = clips[stack[-1]]
+        elif stack and scene.cmds[stack[-1]].kind == "PushMask":
+            clip = both(clip, scene.cmds[stack[-1]].clip)
         if c.kind == "Pop":
             mates[i] = stack.pop()
             clip = clips[mates[i]]

@@ -1,0 +1,95 @@
+mod:wp18_effects;
+
+use "../src/api/blur_filter_fb.npk".*;
+use "../src/api/cursor_overlay_fb.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+// The case: a variance, or a sigma in 64ths of a pixel when n[1] is 1, the width and the height, and the pixels. The answer: the kernel, and the picture blurred in both directions.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    BlurLines:room = raw blur_lines();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        BlurKernel:k = is (c.n[1i64] == 1i64) : raw kernel_for(c.n[0i64]) : raw blur_kernel(c.n[0i64]);
+        int64:w = c.n[2i64];
+        int64:h = c.n[3i64];
+        int64:n = w * h;
+        List<uint32>:p = raw list_init::<uint32>(n + 1i64);
+        List<uint32>:q = raw list_init::<uint32>(n + 1i64);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            int64:g = c.from + (4i64 * i);
+            drop list_push(@p, (b[g] => uint32) | ((b[g + 1i64] => uint32) << 8u32) | ((b[g + 2i64] => uint32) << 16u32) | ((b[g + 3i64] => uint32) << 24u32));
+            drop list_push(@q, 0u32);
+            i = i + 1i64;
+        }
+        if (n > 0i64) {
+            discard(raw blur_and_turn(@room, p[0i64...n], w, h, k, q[0i64...n]));
+            discard(raw blur_and_turn(@room, q[0i64...n], h, w, k, p[0i64...n]));
+        }
+        i = 0i64;
+        while (i < n) decreases (n - i) { drop put32(@o, p[i] => int64); i = i + 1i64; }
+        drop answer(k.radius, k.full =>! int64, k.edge =>! int64, raw blur_reach(c.n[0i64]), o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_blur = int32() never fails {
+    BlurKernel:k = raw kernel_for(raw veil_any(1i64));
+    discard(raw blur_kernel(raw veil_any(2i64)));
+    discard(raw blur_reach(raw veil_any(3i64)));
+    uint32[12]:s = [];
+    uint32[12]:d = [];
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { s[i] = (raw veil_int(i, 0i64, 65280i64)) =>! uint32; i = i + 1i64; }
+    drop blur_pass(s[0i64...12i64], d[0i64...12i64], k);
+    discard(raw cells_for(RectPx{ x0: raw veil_any(4i64), y0: raw veil_any(5i64), x1: raw veil_any(6i64), y1: raw veil_any(7i64) }, raw veil_any(8i64), raw veil_int(9i64, 0i64, 32768i64),
+                          raw veil_int(10i64, 0i64, 32768i64)));
+    // Making a row smaller, and adding it to the sums
+    uint32[4]:line = [];
+    uint64[8]:sums = [];
+    int64:c = raw veil_any(11i64);
+    if ((c >= 0i64) && (c <= 9i64)) { drop reduce_row(s[0i64...12i64], c, c + 2i64, line[0i64...4i64]); }
+    drop reduce_row(s[0i64...12i64], raw veil_any(12i64), raw veil_any(13i64), line[0i64...4i64]);
+    int64:y0 = raw veil_int(14i64, 0i64, 9i64);
+    drop add_reduced(line[0i64...4i64], raw veil_any(15i64), raw veil_int(16i64, 0i64, 30i64), y0, y0 + 2i64, sums[0i64...8i64]);
+    drop cells_from_sums(sums[0i64...8i64], s[0i64...4i64]);
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit raw proof_blur();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

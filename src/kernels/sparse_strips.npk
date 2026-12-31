@@ -547,7 +547,7 @@ pub func:strips_in_tile = TileCover(FbCmdList->:l, int64:from, int64:count, int6
             while ((x < begin) && (x < 16i64)) decreases (16i64 - x) { drop put_column(cov, x, band, 0u8, 0u8, 0u8, 0u8); every = false; x = x + 1i64; }
             while ((x < 16i64) && (x < begin + width)) decreases (16i64 - x) {
                 int64:at = (s.alpha => int64) + (4i64 * (x - begin));
-                if (at + 4i64 > l.coverage.count) { break; }
+                if ((at < 0i64) || (at + 4i64 > l.coverage.count)) { break; }
                 uint8:p = l.coverage[at];
                 uint8:q = l.coverage[at + 1i64];
                 uint8:r = l.coverage[at + 2i64];

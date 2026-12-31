@@ -1,0 +1,31 @@
+mod:fb_target;
+
+// What a renderer needs of a place that frames go to: memory, the buffer of a window, or a screen. It asks for a buffer, puts rows of finished pixels into it, and has it shown. It never sees
+// the memory itself, and nothing here can read it.
+use "./primitives_fb.npk".*;
+use "../damage/dirty_region.npk".*;
+
+#[derive(Copy)]
+pub enum:FrameOutcome = {
+    Presented;
+    FlipPending;            // the screen has not shown the frame before yet: draw again when it has
+    NoFreeSlot;             // every buffer is in use by the window system
+    Disconnected;           // there is no screen
+    Paused;                 // the screen belongs to another session
+};
+
+#[derive(Copy)]
+pub struct:TargetSize = { int64:width; int64:height; int64:pixel_bytes; };
+
+// A buffer to draw into, when `ok`. It shows what was drawn `age` frames ago, and something unknown when that is 0.
+#[derive(Copy)]
+pub struct:FbLease = { bool:ok; FrameOutcome:outcome; int64:age; };
+
+pub trait:FbTarget = {
+    func:size = TargetSize(Self->:self) never fails;
+    func:lease = FbLease(Self->:self) never fails;
+    // Rows of `width` pixels that are `stride` pixels apart, to the pixel (x, y) of the buffer and on. It is called from the top to the bottom, 16 rows or less at a time
+    func:put = NIL(Self->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails;
+    // Everything is in the buffer. `changed` is what differs from the frame that was shown before
+    func:show = FrameOutcome(Self->:self, DirtyRegion->:changed) never fails;
+};

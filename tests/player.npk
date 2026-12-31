@@ -1,0 +1,155 @@
+mod:player;
+
+// Plays a script that tests/player.py has written on a renderer and a target of any kind: pages, qualities, a pointer, other sizes, and frames. After each frame it answers with what the target
+// shows.
+use "../src/api/atlas_shelf_fb.npk".*;
+use "../src/api/fb_renderer.npk".*;
+use "../src/api/perf_counters_fb.npk".*;
+use "../src/backends/headless_mem.npk".*;
+use "../src/contracts/fb_target.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/damage/dirty_region.npk".*;
+use "../src/kernels/sparse_strips.npk".*;
+use "./batch.npk".*;
+use "./scene.npk".*;
+use "./words.npk".*;
+
+// What a test wants of a target.
+pub trait:Watched = {
+    func:picture = NIL(Self->:self, Out->:o) never fails;                               // its bytes, from the first row to the last
+    func:resize = bool(Self->:self, int64:width, int64:height) never fails;
+    func:tell = int64(Self->:self, int64:what, int64:a, int64:b) never fails;           // whatever only this kind can do
+};
+
+impl:HeadlessTarget:Watched = {
+    func:picture = NIL(HeadlessTarget->:self, Out->:o) never fails { drop put_text(o, self.memory[0i64...self.memory.count]); pass NIL; };
+    func:resize = bool(HeadlessTarget->:self, int64:width, int64:height) never fails {
+        HeadlessTarget:n = raw fb_create_headless_as(width, height, self.desc.format, self.desc.layout, 0i64, DEFAULT_FB_LIMITS);
+        self.desc = n.desc;
+        self.memory = move(n.memory);
+        self.known = false;
+        pass (self.desc.width > 0i64);
+    };
+    func:tell = int64(HeadlessTarget->:_~self, int64:_~what, int64:_~a, int64:_~b) never fails { pass 0i64; };
+};
+
+pub func:format_of = PixelFormat(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass PixelFormat.Bgra8Premul; }, (1i64) { pass PixelFormat.Xrgb8888; }, (2i64) { pass PixelFormat.Argb8888; }, (3i64) { pass PixelFormat.Abgr8888; },
+        (4i64) { pass PixelFormat.Xbgr8888; }, (5i64) { pass PixelFormat.Bgr888; }, (6i64) { pass PixelFormat.Rgb888; }, (7i64) { pass PixelFormat.Rgb565; }, (*) { pass PixelFormat.Bitfield; }
+    }
+};
+
+func:number_of_error = int64(FbError:e) pure never fails {
+    pick (e) {
+        (FbError.None) { pass 0i64; }, (FbError.BadArgument) { pass 1i64; }, (FbError.TooLarge) { pass 2i64; }, (FbError.NoSuchPage) { pass 3i64; }, (FbError.NotPremultiplied) { pass 4i64; },
+        (FbError.BadCommands) { pass 5i64; }, (FbError.NoTarget) { pass 6i64; }
+    }
+};
+
+func:number_of_outcome = int64(FrameOutcome:o) pure never fails {
+    pick (o) {
+        (FrameOutcome.Presented) { pass 0i64; }, (FrameOutcome.FlipPending) { pass 1i64; }, (FrameOutcome.NoFreeSlot) { pass 2i64; }, (FrameOutcome.Disconnected) { pass 3i64; },
+        (FrameOutcome.Paused) { pass 4i64; }
+    }
+};
+
+func:page_format = FbPageFormat(int64:k) pure never fails { pass (is (k == 0i64) : FbPageFormat.R8Unorm : (is (k == 1i64) : FbPageFormat.LcdBgra8 : FbPageFormat.Bgra8Premul)); };
+
+// Scripts are numbers: what to do, and what it takes. 0 is the end.
+pub func:play<T: FbTarget & Watched> = NIL(T->:t, bool:kept, fixed uint8[]:b, int64:from, Out->:o) never fails {
+    FbLimits:limits = DEFAULT_FB_LIMITS;
+    limits.retain_shadow = kept;
+    FbRenderer:r = raw fb_renderer(limits);
+    FbCmdList:l = raw cmd_list();
+    List<int64>:ids = raw list_init::<int64>(8i64);         // of pages, by the numbers that the script gives them
+    int64:p = from;
+    int64:what = raw get64(b, p);
+    while (what != 0i64) unbounded {
+        p = p + 8i64;
+        int64[8]:n = [];
+        int64:k = 0i64;
+        while ((k < 8i64) && (p + (8i64 * k) + 8i64 <= b.len)) decreases (8i64 - k) { n[k] = raw get64(b, p + (8i64 * k)); k = k + 1i64; }
+        pick (what) {
+            (1i64) {            // a page: its format, width and height
+                FbPageResult:g = raw fb_page_create(@r.pages, raw page_format(n[0i64]), n[1i64], n[2i64]);
+                drop list_push(@ids, g.page.id);
+                drop answer(raw number_of_error(g.err), g.page.id, 0i64, 0i64, b[0i64...0i64]);
+                p = p + 24i64;
+            },
+            (2i64) {            // pixels for one: its number, x, y, width, height, stride, how many bytes, and these
+                FbError:e = raw fb_page_write_rect(@r.pages, FbPageId{ id: ids[n[0i64]] }, n[1i64], n[2i64], n[3i64], n[4i64], b[(p + 56i64)...(p + 56i64 + n[6i64])], n[5i64]);
+                drop answer(raw number_of_error(e), 0i64, 0i64, 0i64, b[0i64...0i64]);
+                p = p + 56i64 + n[6i64];
+            },
+            (3i64) {            // one less
+                drop answer(raw number_of_error(raw fb_page_destroy(@r.pages, FbPageId{ id: ids[n[0i64]] })), 0i64, 0i64, 0i64, b[0i64...0i64]);
+                p = p + 8i64;
+            },
+            (4i64) {
+                drop fb_set_quality(@r, is (n[0i64] == 0i64) : FbQuality.Full : (is (n[0i64] == 1i64) : FbQuality.NoBlur : FbQuality.NoBlurNoShadow));
+                p = p + 8i64;
+            },
+            (5i64) {            // the picture of the pointer: width, height, and its hot spot
+                List<uint32>:c = raw list_init::<uint32>(64i64);
+                k = 0i64;
+                p = p + 32i64;
+                while (k < n[0i64] * n[1i64]) decreases ((n[0i64] * n[1i64]) - k) { drop list_push(@c, raw word32(b, p + (4i64 * k))); k = k + 1i64; }
+                bool:good = raw fb_set_cursor(@r, c[0i64...c.count], n[0i64], n[1i64], n[2i64], n[3i64]);
+                drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, b[0i64...0i64]);
+                p = p + (4i64 * k);
+            },
+            (6i64) {
+                drop fb_move_cursor(@r, n[0i64], n[1i64], n[2i64] != 0i64);
+                p = p + 24i64;
+            },
+            (7i64) {            // another size of the target
+                drop answer(is (raw t.resize(n[0i64], n[1i64])) : 1i64 : 0i64, 0i64, 0i64, 0i64, b[0i64...0i64]);
+                p = p + 16i64;
+            },
+            (8i64) {
+                drop answer(raw t.tell(n[0i64], n[1i64], n[2i64]), 0i64, 0i64, 0i64, b[0i64...0i64]);
+                p = p + 24i64;
+            },
+            (*) {               // a frame: how many rectangles have changed, these, whether pages are given by the numbers of this script, and the scene
+                TargetSize:size = raw t.size();
+                DirtyRegion:d = raw dirty_region(raw at_least_one(size.width), raw at_least_one(size.height));
+                p = p + 8i64;
+                k = n[0i64];
+                while (k > 0i64) decreases k {
+                    drop add_damage(@d, RectPx{ x0: raw get64(b, p), y0: raw get64(b, p + 8i64), x1: raw get64(b, p + 16i64), y1: raw get64(b, p + 24i64) });
+                    p = p + 32i64;
+                    k = k - 1i64;
+                }
+                p = raw read_scene(b, p, raw at_least_one(size.width), raw at_least_one(size.height), @l);
+                k = 0i64;
+                while (k < l.cmds.count) decreases (l.cmds.count - k) {
+                    int64:g = l.cmds[k].page;
+                    if ((g >= 0i64) && (g < ids.count)) { l.cmds[k].page = ids[g]; }
+                    k = k + 1i64;
+                }
+                FbFrame:f = raw fb_render_frame(@r, t, @l, @d);
+                o.n = 0i64;
+                FbCounters:c = r.counters;
+                drop put64(o, c.dirty_tiles_rendered);
+                drop put64(o, c.tiles_culled_opaque);
+                drop put64(o, c.tiles_copied);
+                drop put64(o, c.scanout_bytes_streamed);
+                drop put64(o, c.blurred_pixels);
+                drop put64(o, c.missing_pages);
+                int64:pixels = r.source.count + r.turned.count + (2i64 * r.sums.count);
+                k = 0i64;
+                while (k < r.painter.backdrops.count) decreases (r.painter.backdrops.count - k) { pixels = pixels + r.painter.backdrops[k].pixels.count; k = k + 1i64; }
+                drop put64(o, pixels);
+                drop put64(o, r.changed.count);
+                drop t.picture(o);
+                drop answer(raw number_of_error(f.err), raw number_of_outcome(f.outcome), size.width, size.height, o.bytes[0i64...o.n]);
+            }
+        }
+        what = raw get64(b, p);
+    }
+    pass NIL;
+};
+
+func:at_least_one = int64(int64:v) pure never fails { pass (is (v < 1i64) : 1i64 : v); };

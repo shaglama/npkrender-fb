@@ -1,0 +1,324 @@
+mod:headless_mem;
+
+// Targets in memory: bytes of its own, memory that somebody else has (a frame buffer that firmware has set up, or a part of a larger picture), and the buffers of a window, which lie in a file
+// without a name that can neither shrink nor grow. The window system maps the same file; what is said to it, and when, is the caller's business.
+use "../contracts/pixel_scanout.npk".*;
+use "../contracts/primitives_fb.npk".*;
+use "../contracts/fb_target.npk".*;
+use "../damage/dirty_region.npk".*;
+use "../kernels/scanout_convert.npk".*;
+
+fixed ScanoutDesc:NO_SCANOUT = ScanoutDesc{ format: PixelFormat.Bgra8Premul,
+    layout: BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 },
+    width: 0i64, height: 0i64, pitch: 0i64, offset: 0i64 };
+
+// --- Bytes of its own
+
+pub struct:HeadlessTarget = {
+    ScanoutDesc:desc;           // without a width when it could not be made
+    List<uint8>:memory;
+    bool:known;                 // it shows the last frame
+};
+
+// `pitch` may be 0 for rows without anything between them. A target that would be too large, or makes no sense, has the width 0, and nothing can be drawn for it.
+pub func:fb_create_headless = HeadlessTarget(int64:width, int64:height, PixelFormat:format, int64:pitch, FbLimits:limits) never fails {
+    pass (raw fb_create_headless_as(width, height, format, raw layout_of(format), pitch, limits));
+};
+
+// With places for the bits of its own, for PixelFormat.Bitfield.
+pub func:fb_create_headless_as = HeadlessTarget(int64:width, int64:height, PixelFormat:format, BitfieldLayout:layout, int64:pitch, FbLimits:limits) never fails {
+    HeadlessTarget:t = HeadlessTarget{ desc: NO_SCANOUT, memory: raw list_init::<uint8>(1i64), known: false };
+    if ((width < 1i64) || (height < 1i64) || (width > MOST_SIDE) || (height > MOST_SIDE)) { pass t; }
+    ScanoutDesc:d = ScanoutDesc{ format: format, layout: layout, width: width, height: height, pitch: is (pitch == 0i64) : width * 4i64 : pitch, offset: 0i64 };
+    if (!(raw layout_is_good(layout))) { pass t; }
+    if (pitch == 0i64) { d.pitch = width * layout.bytes; }
+    if ((d.pitch < 1i64) || (d.pitch > MOST_PITCH)) { pass t; }
+    int64:n = height * d.pitch;
+    if ((n > limits.max_surface_bytes) || (!(raw scanout_is_good(d, n)))) { pass t; }
+    t.memory = raw list_init::<uint8>(n);
+    while (t.memory.count < n) decreases (n - t.memory.count) { drop list_push(@t.memory, 0u8); }
+    t.desc = d;
+    pass t;
+};
+
+impl:HeadlessTarget:FbTarget = {
+    func:size = TargetSize(HeadlessTarget->:self) never fails { pass TargetSize{ width: self.desc.width, height: self.desc.height, pixel_bytes: self.desc.layout.bytes }; };
+    func:lease = FbLease(HeadlessTarget->:self) never fails { pass FbLease{ ok: true, outcome: FrameOutcome.Presented, age: is (self.known) : 1i64 : 0i64 }; };
+    func:put = NIL(HeadlessTarget->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+        discard(raw flush_tile_to_scanout(pixels, stride, width, height, self.desc, x, y, self.memory[0i64...self.memory.count]));
+        pass NIL;
+    };
+    func:show = FrameOutcome(HeadlessTarget->:self, DirtyRegion->:_~changed) never fails {
+        self.known = true;
+        pass FrameOutcome.Presented;
+    };
+};
+
+// --- Memory of somebody else
+
+pub struct:RawScanoutTarget = {
+    ScanoutDesc:desc;
+    wild uint8->:first;
+    int64:bytes;
+    bool:known;
+};
+
+// The memory has to be there, and nobody else may write to it, for as long as the target is used: nothing checks that. It gets the width 0 when the description doesn't fit into it.
+pub func:fb_open_raw = RawScanoutTarget(uint8[]:memory, ScanoutDesc:desc) never fails {
+    if (!(raw scanout_is_good(desc, memory.len))) { pass RawScanoutTarget{ desc: NO_SCANOUT, first: #wild_ptr<uint8>(0i64), bytes: 0i64, known: false }; }
+    pass RawScanoutTarget{ desc: desc, first: memory.ptr =>! wild uint8->, bytes: memory.len, known: false };
+};
+
+// Somebody else has written to it after all: the next frame is copied as a whole.
+pub func:fb_raw_forget = NIL(RawScanoutTarget->:t) never fails { t.known = false; pass NIL; };
+
+impl:RawScanoutTarget:FbTarget = {
+    func:size = TargetSize(RawScanoutTarget->:self) never fails { pass TargetSize{ width: self.desc.width, height: self.desc.height, pixel_bytes: self.desc.layout.bytes }; };
+    func:lease = FbLease(RawScanoutTarget->:self) never fails { pass FbLease{ ok: true, outcome: FrameOutcome.Presented, age: is (self.known) : 1i64 : 0i64 }; };
+    func:put = NIL(RawScanoutTarget->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+        if (self.bytes < 1i64) { pass NIL; }
+        uint8[]:memory = #wild_slice<uint8>(self.first, self.bytes);
+        discard(raw flush_tile_to_scanout(pixels, stride, width, height, self.desc, x, y, memory));
+        pass NIL;
+    };
+    func:show = FrameOutcome(RawScanoutTarget->:self, DirtyRegion->:_~changed) never fails {
+        self.known = true;
+        pass FrameOutcome.Presented;
+    };
+};
+
+// --- The buffers of a window
+
+fixed int64:SYS_CLOSE = 3i64;
+fixed int64:SYS_MMAP = 9i64;
+fixed int64:SYS_MUNMAP = 11i64;
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_FTRUNCATE = 77i64;
+fixed int64:SYS_MEMFD_CREATE = 319i64;
+fixed int64:CLOEXEC_AND_SEALING = 3i64;     // MFD_CLOEXEC | MFD_ALLOW_SEALING
+fixed int64:F_ADD_SEALS = 1033i64;
+fixed int64:SEALS = 7i64;                   // F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW: its size and these stay as they are
+fixed int64:READ_AND_WRITE = 3i64;
+fixed int64:SHARED_MAP = 1i64;
+fixed int64:POOL_SLOTS = 3i64;
+
+#[derive(Copy)]
+pub struct:ShmSlotInfo = { int64:offset; int64:width; int64:height; int64:stride; int64:generation; };     // the generation is another one whenever any of these has changed
+
+#[derive(Copy)]
+struct:ShmSlot = { bool:busy; int64:generation; int64:drawn; };         // in which frame it was drawn last, or 0 when what it shows is unknown
+
+// One mapped file. `busy` counts the slots that the window system had when it was replaced.
+#[derive(Copy)]
+struct:ShmFile = { int64:handle; int64:address; int64:bytes; int64:first; int64:last; int64:busy; };       // with the generations that its slots had
+
+#[derive(Copy)]
+pub struct:SlotLease = { bool:ok; int64:index; int64:age; };
+
+pub struct:SealedShmSwapPool = {
+    int64:width; int64:height;          // 0 when there is no file
+    int64:stride;
+    PixelFormat:format;
+    int64:capacity;                     // of a slot, in bytes
+    ShmFile:file;
+    List<ShmFile>:replaced;             // that the window system may still read
+    ShmSlot[3]:slots;
+    int64:current;                      // the slot that is drawn into, or -1
+    int64:frames;
+    int64:generation;
+    int64:most_bytes;
+    bool:refused;                       // the system had no file or no memory for it
+};
+
+fixed ShmFile:NO_FILE = ShmFile{ handle: -1i64, address: 0i64, bytes: 0i64, first: 0i64, last: 0i64, busy: 0i64 };
+
+func:close_file = NIL(ShmFile:f) never fails {
+    if (f.bytes > 0i64) { discard(sys(SYS_MUNMAP, f.address, f.bytes) ?| 0i64); }
+    if (f.handle >= 0i64) { discard(sys(SYS_CLOSE, f.handle) ?| 0i64); }
+    pass NIL;
+};
+
+// A file of so many bytes, sealed before anything is in it. Only the pages that are written to take any memory.
+func:open_file = ShmFile(int64:bytes, SealedShmSwapPool->:p) never fails {
+    uint8[8]:name = [110u8, 112u8, 107u8, 45u8, 102u8, 98u8, 0u8, 0u8];         // npk-fb
+    ShmFile:f = NO_FILE;
+    Result<int64>:r = sys(SYS_MEMFD_CREATE, name[0i64...8i64].ptr, CLOEXEC_AND_SEALING);
+    if (r.is_error) { p.refused = true; pass NO_FILE; }
+    f.handle = r.value;
+    r = sys(SYS_FTRUNCATE, f.handle, bytes);
+    if (!r.is_error) { r = sys(SYS_FCNTL, f.handle, F_ADD_SEALS, SEALS); }
+    if (!r.is_error) { r = sys(SYS_MMAP, 0i64, bytes, READ_AND_WRITE, SHARED_MAP, f.handle, 0i64); }
+    if (r.is_error) {
+        p.refused = true;
+        drop close_file(f);
+        pass NO_FILE;
+    }
+    f.address = r.value;
+    f.bytes = bytes;
+    pass f;
+};
+
+func:row_bytes = int64(int64:width) pure never fails { pass ((width * 4i64) + 63i64) & -64i64; };
+
+// Two buffers for a window of this size, and a third for when both are in use. `format` is Argb8888 (or Bgra8Premul, which is the same) or Xrgb8888.
+pub func:fb_create_shm_pool = SealedShmSwapPool(int64:width, int64:height, PixelFormat:format, FbLimits:limits) never fails {
+    SealedShmSwapPool:p = SealedShmSwapPool{ width: 0i64, height: 0i64, stride: 0i64, format: format, capacity: 0i64, file: NO_FILE, replaced: raw list_init::<ShmFile>(2i64), slots: [],
+                                             current: -1i64, frames: 0i64, generation: 0i64, most_bytes: limits.max_surface_bytes, refused: false };
+    discard(raw fb_pool_resize(@p, width, height));
+    pass p;
+};
+
+#[derive(Copy)]
+pub enum:PoolChange = {
+    Same;
+    NewSlots;           // the same file, and other places or sizes of the slots: new wl_buffer objects are needed
+    NewFile;            // fb_pool_fd and fb_pool_bytes are others, too
+    Refused;            // too large, or the system has no memory: everything is as before
+};
+
+// Another size. What the window system still reads isn't touched.
+pub func:fb_pool_resize = PoolChange(SealedShmSwapPool->:p, int64:width, int64:height) never fails {
+    if ((width < 1i64) || (height < 1i64) || (width > MOST_SIDE) || (height > MOST_SIDE)) { pass PoolChange.Refused; }
+    if ((width == p.width) && (height == p.height)) { pass PoolChange.Same; }
+    if ((raw layout_of(p.format)).bytes != 4i64) { pass PoolChange.Refused; }
+    int64:stride = raw row_bytes(width);
+    int64:need = stride * height;
+    if (need > p.most_bytes) { pass PoolChange.Refused; }
+    PoolChange:change = PoolChange.NewSlots;
+    if (need > p.capacity) {
+        // Half as much again, so that a window that is made larger slowly doesn't need a new file for every step. The first one is as large as it has to be
+        int64:room = is (p.capacity == 0i64) : need : (((need + (need >> 1i64)) + 4095i64) & -4096i64);
+        if (room > p.most_bytes) { room = need; }
+        ShmFile:f = raw open_file(((room + 4095i64) & -4096i64) * POOL_SLOTS, p);
+        if (f.handle < 0i64) { pass PoolChange.Refused; }
+        if (p.file.handle >= 0i64) {
+            ShmFile:gone = p.file;
+            gone.last = p.generation;
+            gone.busy = 0i64;
+            int64:i = 0i64;
+            while (i < POOL_SLOTS) decreases (POOL_SLOTS - i) { if (p.slots[i].busy) { gone.busy = gone.busy + 1i64; } i = i + 1i64; }
+            drop list_push(@p.replaced, gone);
+        }
+        f.first = p.generation + 1i64;
+        p.file = f;
+        p.capacity = (room + 4095i64) & -4096i64;
+        change = PoolChange.NewFile;
+    }
+    p.width = width;
+    p.height = height;
+    p.stride = stride;
+    p.current = -1i64;
+    p.generation = p.generation + 1i64;
+    int64:i = 0i64;
+    while (i < POOL_SLOTS) decreases (POOL_SLOTS - i) {
+        // The same memory is as busy as before, whatever its rows are now
+        p.slots[i] = ShmSlot{ busy: (change == PoolChange.NewSlots) && p.slots[i].busy, generation: p.generation, drawn: 0i64 };
+        i = i + 1i64;
+    }
+    pass change;
+};
+
+// The file, to be sent to the window system. It stays the pool's: the caller doesn't close it.
+pub func:fb_pool_fd = int64(SealedShmSwapPool->:p) never fails { pass p.file.handle; };
+pub func:fb_pool_bytes = int64(SealedShmSwapPool->:p) never fails { pass p.file.bytes; };
+
+pub func:fb_pool_slot = ShmSlotInfo(SealedShmSwapPool->:p, int64:index) never fails {
+    if ((index < 0i64) || (index >= POOL_SLOTS) || (p.width == 0i64)) { pass ShmSlotInfo{ offset: 0i64, width: 0i64, height: 0i64, stride: 0i64, generation: 0i64 }; }
+    pass ShmSlotInfo{ offset: index * p.capacity, width: p.width, height: p.height, stride: p.stride, generation: p.slots[index].generation };
+};
+
+func:age_of = int64(SealedShmSwapPool->:p, int64:i) never fails { pass (is (p.slots[i].drawn == 0i64) : 0i64 : p.frames - p.slots[i].drawn + 1i64); };
+
+// The slot to draw the next frame into: the one of the first two that lacks least, or the third when the window system has both. The same one again until it is submitted.
+pub func:fb_pool_acquire = SlotLease(SealedShmSwapPool->:p) never fails {
+    if (p.width == 0i64) { pass SlotLease{ ok: false, index: -1i64, age: 0i64 }; }
+    if (p.current < 0i64) {
+        int64:best = -1i64;
+        int64:i = 0i64;
+        while (i < POOL_SLOTS) decreases (POOL_SLOTS - i) {
+            if ((!p.slots[i].busy) && ((i < 2i64) || (best < 0i64))) { if ((best < 0i64) || (p.slots[i].drawn > p.slots[best].drawn)) { best = i; } }
+            i = i + 1i64;
+        }
+        if (best < 0i64) { pass SlotLease{ ok: false, index: -1i64, age: 0i64 }; }
+        p.current = best;
+    }
+    pass SlotLease{ ok: true, index: p.current, age: raw age_of(p, p.current) };
+};
+
+// The window system has the slot now, and nothing writes to it before it is given back.
+pub func:fb_pool_mark_submitted = NIL(SealedShmSwapPool->:p, int64:index) never fails {
+    if ((index < 0i64) || (index >= POOL_SLOTS)) { pass NIL; }
+    p.slots[index].busy = true;
+    if (p.current == index) { p.current = -1i64; }
+    pass NIL;
+};
+
+// It has given a slot back that had this generation when it was submitted: maybe one of a file that has been replaced since.
+pub func:fb_pool_mark_released = NIL(SealedShmSwapPool->:p, int64:index, int64:generation) never fails {
+    if ((index < 0i64) || (index >= POOL_SLOTS)) { pass NIL; }
+    if (generation >= p.file.first) {
+        p.slots[index].busy = false;
+        pass NIL;
+    }
+    int64:i = 0i64;
+    while (i < p.replaced.count) decreases (p.replaced.count - i) {
+        ShmFile:f = p.replaced[i];
+        if ((generation >= f.first) && (generation <= f.last) && (f.busy > 0i64)) { p.replaced[i].busy = f.busy - 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The caller has destroyed what it had made of the files that were replaced: those that the window system has given back are closed. How many are left, for a later call.
+pub func:fb_pool_retire = int64(SealedShmSwapPool->:p) never fails {
+    int64:kept = 0i64;
+    int64:i = 0i64;
+    while (i < p.replaced.count) decreases (p.replaced.count - i) {
+        ShmFile:f = p.replaced[i];
+        if (f.busy == 0i64) { drop close_file(f); }
+        else {
+            p.replaced[kept] = f;
+            kept = kept + 1i64;
+        }
+        i = i + 1i64;
+    }
+    while (p.replaced.count > kept) decreases p.replaced.count { discard(raw list_pop(@p.replaced)); }
+    pass kept;
+};
+
+// Gives all memory and files back, whoever still uses them: the window system has its own hold on them.
+pub func:fb_pool_close = NIL(SealedShmSwapPool->:p) never fails {
+    int64:i = 0i64;
+    while (i < p.replaced.count) decreases (p.replaced.count - i) { drop close_file(p.replaced[i]); i = i + 1i64; }
+    drop list_clear(@p.replaced);
+    drop close_file(p.file);
+    p.file = NO_FILE;
+    p.width = 0i64;
+    p.height = 0i64;
+    p.capacity = 0i64;
+    p.current = -1i64;
+    pass NIL;
+};
+
+impl:SealedShmSwapPool:FbTarget = {
+    func:size = TargetSize(SealedShmSwapPool->:self) never fails { pass TargetSize{ width: self.width, height: self.height, pixel_bytes: 4i64 }; };
+    func:lease = FbLease(SealedShmSwapPool->:self) never fails {
+        SlotLease:s = raw fb_pool_acquire(self);
+        pass FbLease{ ok: s.ok, outcome: is (s.ok) : FrameOutcome.Presented : FrameOutcome.NoFreeSlot, age: s.age };
+    };
+    func:put = NIL(SealedShmSwapPool->:self, fixed uint32[]:pixels, int64:stride, int64:x, int64:y, int64:width, int64:height) never fails {
+        if ((self.current < 0i64) || (self.file.bytes < POOL_SLOTS * self.capacity)) { pass NIL; }
+        uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(self.file.address + (self.current * self.capacity)), self.capacity);
+        ScanoutDesc:d = ScanoutDesc{ format: self.format, layout: raw layout_of(self.format), width: self.width, height: self.height, pitch: self.stride, offset: 0i64 };
+        discard(raw flush_tile_to_scanout(pixels, stride, width, height, d, x, y, memory));
+        pass NIL;
+    };
+    // The slot is finished. The caller hands it to the window system and says so with fb_pool_mark_submitted
+    func:show = FrameOutcome(SealedShmSwapPool->:self, DirtyRegion->:_~changed) never fails {
+        if (self.current >= 0i64) {
+            self.frames = self.frames + 1i64;
+            self.slots[self.current].drawn = self.frames;
+        }
+        pass FrameOutcome.Presented;
+    };
+};

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The blueprint against itself and against the code: every file of the library is in the file tree and belongs to a work package, no file has two of
-them, each gate belongs to one, every port has what it offers, and nothing under src/ works with floating point, and only src/backends calls the system."""
+them, each gate belongs to one, every port has what it offers, and nothing under src/ works with floating point, and only src/backends calls the system, but for the clock
+of the counters."""
 
 from pathlib import Path
 import re
@@ -66,8 +67,8 @@ assert suites <= set(owner), f"without a work package: {sorted(suites - set(owne
 for path in (ROOT / "src").rglob("*.npk"):
     text = re.sub(r"//.*", "", path.read_text())
     assert not re.search(r"\bflt(32|64)\b", text), f"{path} has floating point"
-    assert path.parent.name == "backends" or not re.search(r"\bsys\(", text), f"{path} calls the system"
+    assert path.parent.name == "backends" or path.name == "perf_counters_fb.npk" or not re.search(r"\bsys\(", text), f"{path} calls the system"
 unknown = set(re.findall(r"AT-FB-\d\d", (ROOT / "scripts/ci.sh").read_text())) - gates
 assert not unknown, f"scripts/ci.sh names {sorted(unknown)}"
 print(f"plan PASS: 26 work packages, 11 ports and 22 gates fit together; {len(there)} of {len([p for p in tree if p.startswith(('src/', 'tools/', 'scripts/'))])} files are there, "
-      "without floating point, and only backends call the system")
+      "without floating point, and only backends and the clock call the system")

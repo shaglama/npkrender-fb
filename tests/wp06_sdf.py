@@ -10,12 +10,12 @@ import struct
 import suite            # says where numpy is
 import numpy as np
 
+from reference import coverage, distance, grown, inside_border, middles, shadow, shaped
 from suite import Program, spread
 
 program = Program(Path(__file__).with_suffix(".npk"))
 rng = random.Random(6)
 SIZE = 96
-K = 15 / 8
 
 # --- Roots and the table
 numbers = [0, 1, 2, 3, 4, -1, -(1 << 63), (1 << 63) - 1, 3037000499**2, 3037000499**2 - 1, 3037000500**2 - 1 & (1 << 63) - 1]
@@ -37,81 +37,6 @@ def erf(x: float) -> float:
 table = Path(suite.ROOT / "src/kernels/sdf_shadow_q6.npk").read_text()
 table = [int(v[:-3]) for v in table[table.index("ERF_LUT = [") + 11:table.index("];", table.index("ERF_LUT = ["))].replace("\n", " ").replace(" ", "").split(",")]
 assert len(table) == 257 and all(abs(v - erf(i / 64) * 65536) <= 1 for i, v in enumerate(table))
-FINE = np.linspace(0, 6, 60001)
-FINE_ERF = np.array([math.erf(x) for x in FINE])
-erfs = lambda x: np.sign(x) * np.interp(np.abs(x), FINE, FINE_ERF)
-
-
-# --- The formulas
-def middles(x0: int, y0: int, w: int = SIZE, h: int = SIZE) -> tuple[np.ndarray, np.ndarray]:
-    return np.meshgrid(x0 + np.arange(w) + 0.5, y0 + np.arange(h) + 0.5)
-
-
-def shaped(box: tuple, radii: tuple) -> tuple:
-    x0, y0, x1, y1 = box
-    x1, y1 = max(x0, x1), max(y0, y1)
-    half = math.floor(min(x1 - x0, y1 - y0) * 32) / 64
-    return (x0, y0, x1, y1), tuple(min(max(r, 0), half) for r in radii)
-
-
-def distance(px: np.ndarray, py: np.ndarray, box: tuple, rx: tuple, ry: tuple) -> np.ndarray:
-    """To the edge of a rectangle whose corners are quarters of ellipses, negative inside. That to an ellipse is the usual first guess, and no less than to the rectangle"""
-    x0, y0, x1, y1 = box
-    left, top = 2 * px < x0 + x1, 2 * py < y0 + y1
-    pick = lambda r: np.where(top, np.where(left, r[0], r[1]), np.where(left, r[3], r[2]))
-    a, b = pick(rx), pick(ry)
-    a, b = np.where(b == 0, 0, a), np.where(a == 0, 0, b)           # a square corner
-    ex, ey = np.where(left, x0 - px, px - x1), np.where(top, y0 - py, py - y1)
-    qx, qy = ex + a, ey + b
-    with np.errstate(divide="ignore", invalid="ignore"):
-        k = np.hypot(qx / a, qy / b)
-        around = np.where(a == b, np.hypot(qx, qy) - a, np.maximum((k - 1) * k / np.hypot(qx / a**2, qy / b**2), np.maximum(ex, ey)))
-    return np.where((qx > 0) & (qy > 0), around, np.maximum(ex, ey))
-
-
-coverage = lambda d: np.clip(0.5 - d, 0, 1) * 255
-
-
-def inside_border(px: np.ndarray, py: np.ndarray, box: tuple, radii: tuple, border: tuple) -> np.ndarray:
-    (x0, y0, x1, y1), radii = shaped(box, radii)
-    t, r, b, l = (max(v, 0) for v in border)
-    inner = x0 + l, y0 + t, x1 - r, y1 - b
-    if inner[0] >= inner[2] or inner[1] >= inner[3]:
-        return np.zeros_like(px)
-    rx = [max(radii[i] - s, 0) for i, s in enumerate((l, r, r, l))]
-    ry = [max(radii[i] - s, 0) for i, s in enumerate((t, t, b, b))]
-    return coverage(distance(px, py, inner, rx, ry))
-
-
-def shadow(px: np.ndarray, py: np.ndarray, box: tuple, radii: tuple, sigma: float, parts: int = 4) -> np.ndarray:
-    """Four parts of the height, or very many for the true integral"""
-    (x0, y0, x1, y1), radii = shaped(box, radii)
-    if x0 >= x1 or y0 >= y1:
-        return np.zeros_like(px)
-    e = lambda d: erfs(d / (sigma * math.sqrt(2)))
-    low, high = y0 - py, y1 - py
-    reach = K * sigma if parts == 4 else 6 * sigma
-    a, b = np.clip(-reach, low, high), np.clip(reach, low, high)
-    total = 0
-    for k in range(parts):
-        e0, e1 = a + (b - a) * k / parts, a + (b - a) * (k + 1) / parts
-        weight = e(high if k == parts - 1 else e1) - e(low if k == 0 else e0)
-        y = py + (e0 + e1) / 2
-        def taken(top: float, bottom: float) -> np.ndarray:
-            out = 0
-            for r, zone in (top, y0 + top - y), (bottom, y - y1 + bottom):
-                out = np.maximum(out, r - np.sqrt(np.maximum(r * r - np.clip(zone, 0, r) ** 2, 0)))
-            return out
-        left, right = x0 + taken(radii[0], radii[3]), x1 - taken(radii[1], radii[2])
-        total = total + weight * (e(right - px) - e(left - px)) / 4
-    return np.clip(total, 0, 1) * 255
-
-
-def grown(box: tuple, radii: tuple, sigma: float, dx: float, dy: float, spread: float, inset: bool) -> tuple:
-    more = -spread if inset else spread
-    return (box[0] + dx - more, box[1] + dy - more, box[2] + dx + more, box[3] + dy + more), tuple(r + more if r > 0 else 0 for r in radii)
-
-
 sixty_fourth = lambda v: round(v * 64) / 64
 
 

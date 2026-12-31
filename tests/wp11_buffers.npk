@@ -1,0 +1,131 @@
+mod:wp11_buffers;
+
+use "../src/backends/headless_mem.npk".*;
+use "../src/contracts/fb_target.npk".*;
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./batch.npk".*;
+use "./player.npk".*;
+use "./words.npk".*;
+
+fixed int64:SYS_FCNTL = 72i64;
+fixed int64:SYS_FTRUNCATE = 77i64;
+fixed int64:F_GETFD = 1i64;
+fixed int64:F_GET_SEALS = 1034i64;
+
+func:said = int64(Result<int64>:r) never fails { pass r ?| -1i64; };
+
+impl:SealedShmSwapPool:Watched = {
+    // The slot that was drawn last, without what lies between its rows
+    func:picture = NIL(SealedShmSwapPool->:self, Out->:o) never fails {
+        if ((self.current < 0i64) || (self.file.bytes == 0i64)) { pass NIL; }
+        ShmSlotInfo:s = raw fb_pool_slot(self, self.current);
+        fixed uint8[]:m = #wild_slice<uint8>(#wild_ptr<uint8>(self.file.address + s.offset), s.stride * s.height);
+        int64:y = 0i64;
+        while (y < s.height) decreases (s.height - y) { drop put_text(o, m[(y * s.stride)...((y * s.stride) + (4i64 * s.width))]); y = y + 1i64; }
+        pass NIL;
+    };
+    func:resize = bool(SealedShmSwapPool->:self, int64:width, int64:height) never fails { pass ((raw fb_pool_resize(self, width, height)) != PoolChange.Refused); };
+    func:tell = int64(SealedShmSwapPool->:self, int64:what, int64:a, int64:b) never fails {
+        ShmSlotInfo:s = raw fb_pool_slot(self, a);
+        pick (what) {
+            (1i64)  { drop fb_pool_mark_submitted(self, a); pass 0i64; },
+            (2i64)  { drop fb_pool_mark_released(self, a, b); pass 0i64; },
+            (3i64)  { pass (raw fb_pool_retire(self)); },
+            (4i64)  { SlotLease:l = raw fb_pool_acquire(self); pass (is (l.ok) : (l.index * 100i64) + l.age : -1i64); },
+            (5i64)  { pass (raw fb_pool_fd(self)); },
+            (6i64)  { pass (raw fb_pool_bytes(self)); },
+            (7i64)  { pass s.offset; },
+            (8i64)  { pass s.stride; },
+            (9i64)  { pass s.generation; },
+            (10i64) { pass (raw said(sys(SYS_FCNTL, raw fb_pool_fd(self), F_GET_SEALS))); },
+            (11i64) { pass (raw said(sys(SYS_FTRUNCATE, raw fb_pool_fd(self), b))); },
+            (12i64) { pass (raw said(sys(SYS_FCNTL, a, F_GETFD))); },                 // whether a file is still open
+            (*)     { drop fb_pool_close(self); pass 0i64; }
+        }
+    };
+};
+
+impl:RawScanoutTarget:Watched = {
+    func:picture = NIL(RawScanoutTarget->:self, Out->:o) never fails { drop put_text(o, #wild_slice<uint8>(self.first, self.bytes)); pass NIL; };
+    func:resize = bool(RawScanoutTarget->:_~self, int64:_~width, int64:_~height) never fails { pass false; };
+    func:tell = int64(RawScanoutTarget->:self, int64:_~what, int64:_~a, int64:_~b) never fails { drop fb_raw_forget(self); pass 0i64; };
+};
+
+// The case: 0 and the width, the height and the format of a pool; or 1, how many bytes of 170 there are, and the format of a target in them, with its own layout, size, pitch and beginning before
+// the script. 2 and a number makes that many files.
+// Makes and leaves as many files as no process may have open, or mapped, at once.
+func:many = int64(int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        SealedShmSwapPool:p = raw fb_create_shm_pool(30i64, 20i64, PixelFormat.Argb8888, DEFAULT_FB_LIMITS);
+        if ((raw fb_pool_resize(@p, 300i64, 200i64)) != PoolChange.NewFile) { pass i; }
+        if (p.replaced.count != 1i64) { pass i; }
+        if ((raw fb_pool_retire(@p)) != 0i64) { pass i; }
+        if (i % 2i64 == 0i64) { discard(raw fb_pool_resize(@p, 600i64, 200i64)); }
+        drop fb_pool_close(@p);
+        if ((raw fb_pool_acquire(@p)).ok) { pass i; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        if (c.n[0i64] == 0i64) {
+            SealedShmSwapPool:t = raw fb_create_shm_pool(c.n[1i64], c.n[2i64], raw format_of(c.n[3i64]), DEFAULT_FB_LIMITS);
+            drop play(@t, c.n[4i64] != 0i64, b[0i64...c.to], c.from, @o);
+            drop fb_pool_close(@t);
+        }
+        else if (c.n[0i64] == 2i64) { drop answer(raw many(c.n[1i64]), 0i64, 0i64, 0i64, b[0i64...0i64]); }
+        else {
+            buffer:memory = buffer_new(c.n[1i64]);
+            int64:i = 0i64;
+            while (i < memory.len) decreases (memory.len - i) { memory[i] = 170u8; i = i + 1i64; }
+            int64[13]:v = [];
+            i = 0i64;
+            while (i < 13i64) decreases (13i64 - i) { v[i] = raw get64(b, c.from + (8i64 * i)); i = i + 1i64; }
+            PixelFormat:f = raw format_of(c.n[2i64]);
+            BitfieldLayout:l = raw layout_of(f);
+            if (f == PixelFormat.Bitfield) {
+                l = BitfieldLayout{ bytes: v[0i64], red_at: v[1i64], red_bits: v[2i64], green_at: v[3i64], green_bits: v[4i64], blue_at: v[5i64], blue_bits: v[6i64], alpha_at: v[7i64],
+                                    alpha_bits: v[8i64] };
+            }
+            RawScanoutTarget:t = raw fb_open_raw(memory[0i64...memory.len], ScanoutDesc{ format: f, layout: l, width: v[9i64], height: v[10i64], pitch: v[11i64], offset: v[12i64] });
+            drop play(@t, c.n[4i64] != 0i64, b[0i64...c.to], c.from + 104i64, @o);
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

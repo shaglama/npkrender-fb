@@ -56,6 +56,8 @@ func:pixels_inside = RectPx(int64:x0, int64:y0, int64:x1, int64:y1) pure never f
 
 func:larger = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
 
+func:length = int64(int64:v) pure never fails { pass (is (v < 0i64) : 0i64 : raw clamp_coord(v)); };
+
 func:contains = bool(RectPx:r, RectPx:t) pure never fails { pass ((r.x0 <= t.x0) && (r.y0 <= t.y0) && (r.x1 >= t.x1) && (r.y1 >= t.y1)); };
 
 // What a command certainly covers with opaque pixels: two rectangles, both within its box.
@@ -77,23 +79,23 @@ func:opaque_core = Core(FbCmdList->:l, FbPrimCmd:c) never fails {
         if (!solid) { pass none; }
     }
     else { pass none; }
-    RectQ6:b = c.box;
+    RectQ6:b = RectQ6{ x0: raw clamp_coord(c.box.x0), y0: raw clamp_coord(c.box.y0), x1: raw clamp_coord(c.box.x1), y1: raw clamp_coord(c.box.y1) };
     if (c.kind == FbPrimKind.OpaqueRect) {
         RectPx:all = raw pixels_inside(b.x0, b.y0, b.x1, b.y1);
         pass Core{ wide: all, high: all };
     }
     // A border that lets something through
     if ((c.kind == FbPrimKind.RRectSdf) && ((c.border_color >> 24u32) != 255u32)) {
-        b.x0 = b.x0 + (raw larger(c.border.left, 0i64));
-        b.x1 = b.x1 - (raw larger(c.border.right, 0i64));
-        b.y0 = b.y0 + (raw larger(c.border.top, 0i64));
-        b.y1 = b.y1 - (raw larger(c.border.bottom, 0i64));
+        b.x0 = b.x0 + (raw length(c.border.left));
+        b.x1 = b.x1 - (raw length(c.border.right));
+        b.y0 = b.y0 + (raw length(c.border.top));
+        b.y1 = b.y1 - (raw length(c.border.bottom));
     }
     // Between the corners, from one side to the other
-    pass Core{ wide: raw pixels_inside(b.x0, b.y0 + (raw larger(raw larger(c.radii.top_left, c.radii.top_right), 0i64)), b.x1,
-                                       b.y1 - (raw larger(raw larger(c.radii.bottom_left, c.radii.bottom_right), 0i64))),
-               high: raw pixels_inside(b.x0 + (raw larger(raw larger(c.radii.top_left, c.radii.bottom_left), 0i64)), b.y0,
-                                       b.x1 - (raw larger(raw larger(c.radii.top_right, c.radii.bottom_right), 0i64)), b.y1) };
+    pass Core{ wide: raw pixels_inside(b.x0, b.y0 + (raw larger(raw length(c.radii.top_left), raw length(c.radii.top_right))), b.x1,
+                                       b.y1 - (raw larger(raw length(c.radii.bottom_left), raw length(c.radii.bottom_right)))),
+               high: raw pixels_inside(b.x0 + (raw larger(raw length(c.radii.top_left), raw length(c.radii.bottom_left))), b.y0,
+                                       b.x1 - (raw larger(raw length(c.radii.top_right), raw length(c.radii.bottom_right))), b.y1) };
 };
 
 // Finds the groups, and cuts the clip of every command to those of the groups around it. False when a Pop has no beginning, a beginning no Pop, or too many are inside of each other.
@@ -107,8 +109,14 @@ pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) n
     while (i < n) decreases (n - i) {
         FbPrimCmd:c = l.cmds[i];
         int64:depth = g.groups.count;
-        RectPx:clip = c.clip;
-        if (depth > 0i64) { clip = raw common_pixels(clip, g.clips[g.groups[depth - 1i64]]); }
+        RectPx:clip = raw common_pixels(c.clip, ALL_PIXELS);
+        if (depth > 0i64) {
+            int64:around = g.groups[depth - 1i64];
+            // A mask hides its layer where nothing of the mask is, too: only what is in it is cut to its clip
+            if (c.kind == FbPrimKind.PushMask) { clip = ALL_PIXELS; }
+            else if (l.cmds[around].kind == FbPrimKind.PushMask) { clip = raw common_pixels(clip, l.cmds[around].clip); }
+            clip = raw common_pixels(clip, g.clips[around]);
+        }
         int64:mate = -1i64;
         if (c.kind == FbPrimKind.Pop) {
             if (depth == 0i64) { pass false; }
@@ -137,8 +145,9 @@ pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) n
     pass (g.groups.count == 0i64);
 };
 
-// Makes the lists of the marked tiles from the row `from` to before the row `to`. The groups must have been matched. False when these are too long: fewer rows may do.
-pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, TileBits->:marked, int64:from, int64:to) never fails {
+// Makes the lists of the marked tiles from the row `from` to before the row `to`, of the first `before` commands. A group that goes on behind these is none. The groups must have been matched.
+// False when the lists are too long: fewer rows may do.
+pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, TileBits->:marked, int64:from, int64:to, int64:before) never fails {
     g.columns = marked.columns;
     g.row_from = is (from < 0i64) : 0i64 : from;
     g.row_to = is (to > marked.rows) : marked.rows : to;
@@ -157,13 +166,14 @@ pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, Til
     }
     if (g.clips.count != l.cmds.count) { pass false; }
     RectPx:target = RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height };
-    i = l.cmds.count;
+    i = is (before < l.cmds.count) : before : l.cmds.count;
     while (i > 0i64) decreases i {
         i = i - 1i64;
         FbPrimCmd:c = l.cmds[i];
         RectPx:r = raw common_pixels(target, raw common_pixels(g.clips[i], raw cmd_bounds(c)));
         if (raw pixels_are_empty(r)) { continue; }
         bool:opens = raw opens_group(c.kind);
+        if (opens && (g.mates[i] >= before)) { continue; }
         int32:mate = g.mates[i] =>! int32;
         // An empty layer or clip is as if it weren't there. An empty mask hides everything, and a blurred backdrop is seen without anything on it
         bool:may_go = ((c.kind == FbPrimKind.PushClip) || ((c.kind == FbPrimKind.PushLayer) && (c.sigma <= 0i64)));

@@ -2,7 +2,7 @@
 
 A 2D renderer for CPUs for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It will draw user interfaces into plain memory, for machines without a GPU, for tests, and for the moment after a GPU driver has died.
 
-**In work.** The kernels are there: damage, rectangles, shadows, gradients, text, outlines and the formats of screens. There is no renderer yet that puts them together. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what is done.
+**In work.** It draws whole frames into memory and into the shared buffers of windows. Screens without a window system, through DRM/KMS and fbdev, are next. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what is done.
 
 ## What it will do
 
@@ -19,6 +19,8 @@ A 2D renderer for CPUs for the [npkgui](https://github.com/shaglama/npkgui) stac
 |---|---|
 | [Blueprint](research/NPKRENDER-FB-MASTER-BLUEPRINT.md) | The design, the interfaces that others rely on, the work packages and their acceptance tests |
 | [Phase 0](roadmap/PHASE0-CHECKLIST.md) | Where to begin |
+| `src/api` | The renderer: from a list of commands and what has changed to a frame on its target; pages of glyphs and pictures, blurs, a pointer |
+| `src/backends` | Targets: memory, memory of somebody else, and the buffers of a window in a sealed file |
 | `src/damage` | What has changed, and which commands each tile of 16 x 16 pixels needs |
 | `src/kernels` | Rectangles with corners, borders, shadows, blending, gradients, text, outlines, and rows of pixels in the format of a screen |
 

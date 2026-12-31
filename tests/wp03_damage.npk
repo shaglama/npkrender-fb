@@ -66,11 +66,11 @@ func:do_bin = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
     TileBits:t = raw tile_bits(c.n[1i64], c.n[2i64]);
     drop mark_region(@t, @d);
     FbCmdList:l = raw cmd_list();
-    discard(raw read_scene(b, p, @l));
+    discard(raw read_scene(b, p, c.n[1i64], c.n[2i64], @l));
     TileGrid16:g = raw tile_grid();
     bool:good = raw match_groups(@g, @l, 32i64);
     if (good) {
-        good = raw bin_primitives_with_occlusion(@g, @l, @t, c.n[3i64], c.n[4i64]);
+        good = raw bin_primitives_with_occlusion(@g, @l, @t, c.n[3i64], c.n[4i64], l.cmds.count);
         int64:y = 0i64;
         while (y < t.rows) decreases (t.rows - y) {
             int64:x = 0i64;

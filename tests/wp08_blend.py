@@ -10,6 +10,7 @@ import struct
 import suite            # says where numpy is
 import numpy as np
 
+from reference import blend, code, gradient, joined, light, over, rounded, split, times
 from scene import BLENDS
 from suite import Program
 
@@ -28,13 +29,6 @@ def rows(jobs: list[tuple], both: bool = True) -> list[np.ndarray]:
         cov = np.zeros(n, np.uint8) if cov is None else cov
         cases.append((WHAT[what], n, int(value), int(mode), d.astype("<u4").tobytes() + s.astype("<u4").tobytes() + cov.astype(np.uint8).tobytes()))
     return [np.frombuffer(data, dtype="<u4") for *_, data in program.batch([], cases, both=both)]
-
-
-split = lambda w: np.stack([w >> k & 255 for k in (24, 16, 8, 0)], axis=-1).astype(np.int64)       # alpha, red, green, blue
-joined = lambda v: (v[..., 0] << 24 | v[..., 1] << 16 | v[..., 2] << 8 | v[..., 3]).astype(np.uint32)
-rounded = lambda x: (2 * x + 255) // 510                    # x / 255. No product of whole numbers is just between two
-over = lambda d, s: s + rounded(d * (255 - s[..., :1]))
-times = lambda c, m: rounded(c * np.asarray(m)[..., None])
 
 
 def premultiplied(n: int, opaque: float = 0.3) -> np.ndarray:
@@ -82,8 +76,6 @@ for job, got, want in zip(jobs, rows(jobs), wants):
     count += len(want)
 
 # --- Text
-light = lambda v: np.where(v / 255 <= 0.04045, v / 255 / 12.92, ((v / 255 + 0.055) / 1.055) ** 2.4)
-code = lambda x: 255 * np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.maximum(x, 1e-12) ** (1 / 2.4) - 0.055)
 pairs = [(0xFFFFFFFF, 0xFF000000), (0xFF000000, 0xFFFFFFFF)] + [(0xFF000000 | rng.getrandbits(24), 0xFF000000 | rng.getrandbits(24)) for _ in range(64)] + \
         [(rng.randrange(1, 255) << 24 | rng.getrandbits(24), 0xFF000000 | rng.getrandbits(24)) for _ in range(20)]
 worst = 0.0
@@ -113,31 +105,6 @@ for ink in 0xFF3050A0, 0x80FFFFFF:
     assert (rows([("text", d, None, cov, ink, 0)])[0] == want).all()
     a = rows([("text", d, None, cov, ink, 1)])[0]
     assert (a == want).all(), (a, want)
-
-
-# --- Blend modes, as CSS says them
-def blend(mode: str, cb: np.ndarray, cs: np.ndarray) -> np.ndarray:
-    lum = lambda c: (c @ np.array([0.3, 0.59, 0.11]))[..., None]
-    sat = lambda c: c.max(axis=-1, keepdims=True) - c.min(axis=-1, keepdims=True)
-    hard = lambda a, b: np.where(a <= 0.5, 2 * a * b, 1 - 2 * (1 - a) * (1 - b))
-
-    def with_lum(c, l):
-        c = c + l - lum(c)
-        l, n, x = lum(c), c.min(axis=-1, keepdims=True), c.max(axis=-1, keepdims=True)
-        c = np.where(n < 0, l + (c - l) * l / np.where(n < 0, l - n, 1), c)
-        return np.where(x > 1, l + (c - l) * (1 - l) / np.where(x > 1, x - l, 1), c)
-
-    def with_sat(c, s):
-        w = sat(c)
-        return np.where(w > 0, (c - c.min(axis=-1, keepdims=True)) * s / np.where(w > 0, w, 1), 0)
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return {"Multiply": lambda: cb * cs, "Screen": lambda: cb + cs - cb * cs, "Overlay": lambda: hard(cb, cs), "HardLight": lambda: hard(cs, cb), "Darken": lambda: np.minimum(cb, cs),
-                "Lighten": lambda: np.maximum(cb, cs), "ColorDodge": lambda: np.where(cb == 0, 0, np.where(cs >= 1, 1, np.minimum(1, cb / np.where(cs < 1, 1 - cs, 1)))),
-                "ColorBurn": lambda: np.where(cb >= 1, 1, np.where(cs <= 0, 0, 1 - np.minimum(1, (1 - cb) / np.where(cs > 0, cs, 1)))),
-                "SoftLight": lambda: np.where(cs <= 0.5, cb - (1 - 2 * cs) * cb * (1 - cb), cb + (2 * cs - 1) * (np.where(cb <= 0.25, ((16 * cb - 12) * cb + 4) * cb, np.sqrt(cb)) - cb)),
-                "Difference": lambda: np.abs(cb - cs), "Exclusion": lambda: cb + cs - 2 * cb * cs, "Hue": lambda: with_lum(with_sat(cs, sat(cb)), lum(cb)),
-                "Saturation": lambda: with_lum(with_sat(cb, sat(cs)), lum(cb)), "Color": lambda: with_lum(cs, lum(cb)), "Luminosity": lambda: with_lum(cb, lum(cs))}[mode]()
 
 
 modes = {}
@@ -204,23 +171,6 @@ assert worst_angle < 2.5e-6, worst_angle
 
 
 # --- Gradients: the entry of the ramp at each pixel
-def wanted(kind: int, x: np.ndarray, y: np.ndarray, fx: float, fr: float) -> np.ndarray:
-    if kind == 0:
-        return x
-    if kind == 2:
-        return np.arctan2(y, x) / (2 * np.pi) % 1
-    if fx == fr == 0:
-        return np.hypot(x, y)
-    a, b, c = fx * fx - (1 - fr) ** 2, fr * (1 - fr) - (x - fx) * fx, (x - fx) ** 2 + y * y - fr * fr
-    with np.errstate(divide="ignore", invalid="ignore"):
-        if a == 0:
-            t = c / (2 * b)
-            return np.where(fr + t * (1 - fr) >= 0, t, np.nan)
-        root = np.sqrt(b * b - a * c)
-        t1, t2 = np.maximum((b + root) / a, (b - root) / a), np.minimum((b + root) / a, (b - root) / a)
-        return np.where(fr + t1 * (1 - fr) >= 0, t1, np.where(fr + t2 * (1 - fr) >= 0, t2, np.nan))
-
-
 jobs, given = [], []
 for _ in range(3000):
     kind, extend = rng.randrange(3), rng.randrange(3)
@@ -238,7 +188,7 @@ for (kind, extend, (xx, yx, dx, xy, yy, dy), x0, y0, fx, fr), (good, _, _, _, da
     assert good
     got = np.frombuffer(data, dtype="<u4").reshape(16, 16).astype(int) - 1           # -1 for none
     X, Y = np.meshgrid(x0 + np.arange(16) + 0.5, y0 + np.arange(16) + 0.5)
-    t = wanted(kind, xx * X + yx * Y + dx, xy * X + yy * Y + dy, fx, fr)
+    t = gradient(kind, xx * X + yx * Y + dx, xy * X + yy * Y + dy, fx, fr)
     none = np.isnan(t)
     t = np.where(none, 0, t)
     u = np.clip(t, 0, 1) if extend == 0 else t % 1 if extend == 1 else 1 - np.abs(t % 2 - 1)

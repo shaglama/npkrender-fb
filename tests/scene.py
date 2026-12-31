@@ -46,12 +46,18 @@ class Scene:
     gradients: list = field(default_factory=list)       # tuples of the twelve fields of FbGradient
     ramps: list = field(default_factory=list)
     round_clips: list = field(default_factory=list)     # a box and radii
+    paths: list = field(default_factory=list)           # the command that it is for, whether by the even-odd rule, and commands with their points in pixels
 
     def packed(self) -> bytes:
         out = struct.pack("<q", len(self.cmds)) + b"".join(c.packed() for c in self.cmds)
         out += struct.pack("<q", len(self.gradients)) + b"".join(struct.pack("<12q", *g) for g in self.gradients)
         out += struct.pack("<q", len(self.ramps)) + struct.pack(f"<{len(self.ramps)}I", *self.ramps)
-        return out + struct.pack("<q", len(self.round_clips)) + b"".join(struct.pack("<8q", *q6(box), *q6(radii)) for box, radii in self.round_clips)
+        out += struct.pack("<q", len(self.round_clips)) + b"".join(struct.pack("<8q", *q6(box), *q6(radii)) for box, radii in self.round_clips)
+        out += struct.pack("<q", len(self.paths))
+        for index, even_odd, path in self.paths:
+            values = [v for command, *points in path for v in (command, *q6(points))]
+            out += struct.pack(f"<3q{len(values)}q", index, even_odd, len(values), *values)
+        return out
 
 
 def moved(c: Cmd, x: float, y: float) -> Cmd:

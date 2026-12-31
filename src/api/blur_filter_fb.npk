@@ -1,0 +1,334 @@
+mod:blur_filter_fb;
+
+// The blur of what is behind a layer. Three passes of a box in each direction come close to a Gaussian curve; the box has ends that count for less than the rest, so that every width can be had
+// and not only the odd ones. From a sigma of 4 pixels on it is done with a picture that is four times smaller in both directions, whose pixels are called cells here. Each is made of 10 x 10
+// pixels, so that fine lines leave no pattern, and a pixel is made of 3 x 3 cells again. Cells always lie on the same pixels of the target, so that a part that is made again is the same as if
+// everything were. Beyond an edge of the target there is the mirror image of what is in it.
+use "../contracts/primitives_fb.npk".*;
+
+pub fixed int64:REDUCED_SIGMA = 256i64;         // 4 pixels, with 6 fractional bits
+pub fixed int64:MOST_SIGMA = 16384i64;          // 256 pixels: more looks the same
+
+func:low = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:high = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+
+// One of three equal passes: `radius` pixels to both sides count `full`, and one more on each side `edge`. All together are 2^24.
+#[derive(Copy)]
+pub struct:BlurKernel = { int64:radius; uint64:full; uint64:edge; };
+
+// For the variance of all three together, in cells, with 16 fractional bits: 4096 cells at most.
+pub func:blur_kernel = BlurKernel(int64:variance) never fails {
+    int64:v = raw low(raw high(variance, 0i64), 268435456i64);
+    int64:r = 0i64;
+    while ((r < 64i64) && (((r + 1i64) * (r + 2i64)) << 16i64 <= v)) decreases (64i64 - r) { r = r + 1i64; }
+    int64:part = ((2i64 * r) + 1i64) * (v - ((r * (r + 1i64)) << 16i64));
+    int64:all = (6i64 * (((r + 1i64) * (r + 1i64)) << 16i64)) - (2i64 * v);
+    if (all <= 0i64) { pass BlurKernel{ radius: r, full: 0u64, edge: 0u64 }; }
+    int64:sum = (((2i64 * r) + 1i64) * all) + (2i64 * part);
+    if (sum <= 0i64) { pass BlurKernel{ radius: r, full: 0u64, edge: 0u64 }; }
+    pass BlurKernel{ radius: r, full: (((all << 24i64) + (sum >> 1i64)) / sum) =>! uint64, edge: (((part << 24i64) + (sum >> 1i64)) / sum) =>! uint64 };
+};
+
+pub func:blur_is_reduced = bool(int64:sigma) pure never fails { pass (sigma >= REDUCED_SIGMA); };
+
+// Of a sigma in pixels, with 6 fractional bits. Making the picture smaller and larger again blurs it, too: that is 31/64 of a cell's square.
+pub func:kernel_for = BlurKernel(int64:sigma) never fails {
+    int64:s = raw low(raw high(sigma, 0i64), MOST_SIGMA);
+    pass (is (raw blur_is_reduced(s)) : raw blur_kernel((s * s) - 31744i64) : raw blur_kernel(16i64 * s * s));
+};
+
+// How many cells to each side have a part in one.
+pub func:kernel_reach = int64(BlurKernel:k) pure never fails { pass 3i64 * (k.radius + 1i64); };
+
+// How many pixels away from a change the blur changes.
+pub func:blur_reach = int64(int64:sigma) never fails {
+    int64:cells = raw kernel_reach(raw kernel_for(sigma));
+    pass (is (raw blur_is_reduced(sigma)) : (4i64 * cells) + 16i64 : cells);
+};
+
+// --- Lines
+
+// Two lines of four numbers for each pixel, with 8 fractional bits.
+pub struct:BlurLines = { List<uint32>:a; List<uint32>:b; };
+pub func:blur_lines = BlurLines() never fails { pass BlurLines{ a: raw list_init::<uint32>(1i64), b: raw list_init::<uint32>(1i64) }; };
+
+fixed uint64:HALF = 8388608u64;
+
+// The number of a pixel that may be beyond an end. There a line goes on as its own mirror image: so does what is made of it, and three passes are the same as one with all of their weights.
+func:mirrored = int64(int64:i, int64:n) pure never fails {
+    if ((i >= 0i64) && (i < n)) { pass i; }
+    if (n < 1i64) { pass 0i64; }
+    int64:turn = 2i64 * n;
+    int64:m = i % turn;
+    if (m < 0i64) { m = m + turn; }
+    pass (is (m < n) : m : turn - 1i64 - m);
+};
+
+pub func:blur_pass = NIL(fixed uint32[]:s, uint32[]:d, BlurKernel:k) never fails {
+    int64:n = s.len >> 2i64;
+    if ((d.len != s.len) || (n < 1i64) || (k.radius < 0i64) || (k.radius > 64i64)) { pass NIL; }
+    int64:r = k.radius;
+    uint64:p = 0u64;
+    uint64:q = 0u64;
+    uint64:t = 0u64;
+    uint64:u = 0u64;
+    int64:i = -r;
+    while (i <= r) decreases (r + 1i64 - i) {
+        int64:at = 4i64 * (raw mirrored(i, n));
+        p = p +% (s[at] => uint64);
+        q = q +% (s[at + 1i64] => uint64);
+        t = t +% (s[at + 2i64] => uint64);
+        u = u +% (s[at + 3i64] => uint64);
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:p0 = 4i64 * (raw mirrored(i - r - 1i64, n));
+        int64:p1 = 4i64 * (raw mirrored(i - r, n));
+        int64:p2 = 4i64 * (raw mirrored(i + r + 1i64, n));
+        fixed uint32[]:before = s[p0...(p0 + 4i64)];
+        fixed uint32[]:first = s[p1...(p1 + 4i64)];
+        fixed uint32[]:next = s[p2...(p2 + 4i64)];
+        uint32[]:o = d[(4i64 * i)...(4i64 * i + 4i64)];
+        o[0i64] = (((p *% k.full) +% ((before[0i64] => uint64) +% (next[0i64] => uint64)) *% k.edge +% HALF) >> 24u64) =>! uint32;
+        o[1i64] = (((q *% k.full) +% ((before[1i64] => uint64) +% (next[1i64] => uint64)) *% k.edge +% HALF) >> 24u64) =>! uint32;
+        o[2i64] = (((t *% k.full) +% ((before[2i64] => uint64) +% (next[2i64] => uint64)) *% k.edge +% HALF) >> 24u64) =>! uint32;
+        o[3i64] = (((u *% k.full) +% ((before[3i64] => uint64) +% (next[3i64] => uint64)) *% k.edge +% HALF) >> 24u64) =>! uint32;
+        p = p +% (next[0i64] => uint64) -% (first[0i64] => uint64);
+        q = q +% (next[1i64] => uint64) -% (first[1i64] => uint64);
+        t = t +% (next[2i64] => uint64) -% (first[2i64] => uint64);
+        u = u +% (next[3i64] => uint64) -% (first[3i64] => uint64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Blurs each row of a picture, and writes it as a column of the other: doing this twice blurs it in both directions. Beyond an end there is its mirror image.
+pub func:blur_and_turn = bool(BlurLines->:room, fixed uint32[]:s, int64:width, int64:height, BlurKernel:k, uint32[]:d) never fails {
+    if ((width < 1i64) || (height < 1i64) || (width > 65536i64) || (height > 65536i64)) { pass false; }
+    if ((s.len < width * height) || (d.len < width * height)) { pass false; }
+    int64:n = 4i64 * width;
+    while (room.a.count < n) decreases (n - room.a.count) {
+        drop list_push(@room.a, 0u32);
+        drop list_push(@room.b, 0u32);
+    }
+    int64:y = 0i64;
+    while (y < height) decreases (height - y) {
+        fixed uint32[]:row = s[(y * width)...((y * width) + width)];
+        int64:x = 0i64;
+        while (x < width) decreases (width - x) {
+            uint32:c = row[x];
+            uint32[]:o = room.a[(4i64 * x)...(4i64 * x + 4i64)];
+            o[0i64] = (c & 255u32) << 8u32;
+            o[1i64] = c & 65280u32;
+            o[2i64] = (c >> 8u32) & 65280u32;
+            o[3i64] = (c >> 16u32) & 65280u32;
+            x = x + 1i64;
+        }
+        drop blur_pass(room.a[0i64...n], room.b[0i64...n], k);
+        drop blur_pass(room.b[0i64...n], room.a[0i64...n], k);
+        drop blur_pass(room.a[0i64...n], room.b[0i64...n], k);
+        x = 0i64;
+        while (x < width) decreases (width - x) {
+            fixed uint32[]:o = room.b[(4i64 * x)...(4i64 * x + 4i64)];
+            // Alpha is never smaller than a colour, before and after
+            d[(x * height) + y] = ((o[0i64] +% 128u32) >> 8u32) | (((o[1i64] +% 128u32) >> 8u32) << 8u32) | (((o[2i64] +% 128u32) >> 8u32) << 16u32) | (((o[3i64] +% 128u32) >> 8u32) << 24u32);
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass true;
+};
+
+// --- Pictures
+
+// What is behind a layer, blurred.
+pub struct:BackdropImage = {
+    int64:cmd;              // the PushLayer that it belongs to in this frame
+    RectPx:area;            // the pixels that it can be asked for
+    int64:sigma;
+    RectPx:cells;           // those that it has: pixels, or squares of 4 x 4 pixels
+    List<uint32>:pixels;    // a row of cells after the other
+};
+
+pub func:no_backdrop = BackdropImage() never fails { pass BackdropImage{ cmd: -1i64, area: NO_PIXELS, sigma: 0i64, cells: NO_PIXELS, pixels: raw list_init::<uint32>(1i64) }; };
+
+// A size that isn't a multiple of 4 ends within a cell, and its last pixels are made of the next one, too.
+func:cells_along = int64(int64:size) pure never fails { pass (is ((size & 3i64) == 0i64) : size >> 2i64 : (size >> 2i64) + 2i64); };
+
+pub func:all_cells = RectPx(int64:sigma, int64:width, int64:height) pure never fails {
+    if (raw blur_is_reduced(sigma)) { pass RectPx{ x0: 0i64, y0: 0i64, x1: raw cells_along(width), y1: raw cells_along(height) }; }
+    pass RectPx{ x0: 0i64, y0: 0i64, x1: width, y1: height };
+};
+
+// Those that there may be for blurring. Where the last cell ends at the edge the mirror image is made from the cells themselves (blur_pass), and otherwise from the pixels.
+pub func:source_cells = RectPx(int64:sigma, int64:width, int64:height) pure never fails {
+    RectPx:a = raw all_cells(sigma, width, height);
+    if (raw blur_is_reduced(sigma)) {
+        if ((width & 3i64) != 0i64) { a.x1 = 1048576i64; }
+        if ((height & 3i64) != 0i64) { a.y1 = 1048576i64; }
+    }
+    pass a;
+};
+
+// The cells that pixels of a target of this size are made of. The pixel x is nearest to the middle of the cell (2 x + 1) / 8.
+pub func:cells_for = RectPx(RectPx:area, int64:sigma, int64:width, int64:height) pure never fails {
+    RectPx:a = raw common_pixels(area, RectPx{ x0: 0i64, y0: 0i64, x1: width, y1: height });
+    if ((raw pixels_are_empty(a)) || (!(raw blur_is_reduced(sigma)))) { pass a; }
+    RectPx:c = RectPx{ x0: (((2i64 * a.x0) + 1i64) >> 3i64) - 1i64, y0: (((2i64 * a.y0) + 1i64) >> 3i64) - 1i64, x1: (((2i64 * a.x1) - 1i64) >> 3i64) + 2i64,
+                       y1: (((2i64 * a.y1) - 1i64) >> 3i64) + 2i64 };
+    pass (raw common_pixels(c, raw all_cells(sigma, width, height)));
+};
+
+// --- Making it smaller
+
+// What the pixels from 4 c - 3 to 4 c + 6 count for the cell c, in 64ths: 1 3 3 1, and that again for pairs.
+fixed uint32[10]:TAPS = [1u32, 3u32, 6u32, 10u32, 12u32, 12u32, 10u32, 6u32, 3u32, 1u32];
+fixed uint32:RB = 16711935u32;          // every second byte
+
+// The cells x0 to x1 of a row of `width` pixels, of which those that are asked for have to be there: two numbers for each, with two colours of 16 bits, 64 times as large.
+pub func:reduce_row = NIL(fixed uint32[]:s, int64:x0, int64:x1, uint32[]:out) never fails {
+    int64:n = s.len;
+    if ((n < 1i64) || (x1 < x0) || (x0 < 0i64) || (x1 > 1048576i64) || (out.len != 2i64 * (x1 - x0))) { pass NIL; }
+    int64:c = x0;
+    while (c < x1) decreases (x1 - c) {
+        uint32:rb = 0u32;
+        uint32:ag = 0u32;
+        int64:first = (4i64 * c) - 3i64;
+        int64:k = 0i64;
+        if ((first >= 0i64) && (first + 10i64 <= n)) {
+            fixed uint32[]:q = s[first...(first + 10i64)];
+            while (k < 10i64) decreases (10i64 - k) {
+                rb = rb +% ((q[k] & RB) *% TAPS[k]);
+                ag = ag +% (((q[k] >> 8u32) & RB) *% TAPS[k]);
+                k = k + 1i64;
+            }
+        } else {
+            while (k < 10i64) decreases (10i64 - k) {
+                uint32:p = s[raw mirrored(first + k, n)];
+                rb = rb +% ((p & RB) *% TAPS[k]);
+                ag = ag +% (((p >> 8u32) & RB) *% TAPS[k]);
+                k = k + 1i64;
+            }
+        }
+        out[2i64 * (c - x0)] = rb;
+        out[(2i64 * (c - x0)) + 1i64] = ag;
+        c = c + 1i64;
+    }
+    pass NIL;
+};
+
+// Adds such a row, that of the pixels y of `height`, to the sums of the rows of cells y0 to y1: two for each cell, with two colours of 32 bits. It counts wherever the row is seen in the mirrors.
+pub func:add_reduced = NIL(fixed uint32[]:row, int64:y, int64:height, int64:y0, int64:y1, uint64[]:sums) never fails {
+    int64:n = row.len;
+    if ((height < 1i64) || (y < 0i64) || (y >= height) || (y0 < 0i64) || (y1 < y0) || (y1 > 1048576i64) || (sums.len != n * (y1 - y0))) { pass NIL; }
+    int64:turn = 2i64 * height;
+    int64:lowest = (4i64 * y0) - 3i64;
+    int64:highest = (4i64 * (y1 - 1i64)) + 6i64;
+    int64:side = 0i64;
+    while (side < 2i64) decreases (2i64 - side) {
+        // The row itself and its images that have the same order, and those in the mirror
+        int64:base = is (side == 0i64) : y : turn - 1i64 - y;
+        int64:v = (base - lowest) % turn;
+        v = lowest + (is (v < 0i64) : v + turn : v);
+        while (v <= highest) decreases (highest - v) {
+            int64:cy = raw high((v - 3i64) >> 2i64, y0);            // the first cell that ends at or after v
+            while ((cy < y1) && ((4i64 * cy) - 3i64 <= v)) decreases (y1 - cy) {
+                int64:tap = v - (4i64 * cy) + 3i64;
+                if ((tap >= 0i64) && (tap < 10i64)) {
+                    uint64:weight = TAPS[tap] => uint64;
+                    uint64[]:to = sums[((cy - y0) * n)...(((cy - y0) * n) + n)];
+                    int64:i = 0i64;
+                    while (i < n) decreases (n - i) {
+                        uint64:c = row[i] => uint64;
+                        to[i] = to[i] +% (((c & 65535u64) | ((c >> 16u64) << 32u64)) *% weight);
+                        i = i + 1i64;
+                    }
+                }
+                cy = cy + 1i64;
+            }
+            v = v + turn;
+        }
+        side = side + 1i64;
+    }
+    pass NIL;
+};
+
+// The colours of cells from their sums, which are 4096 times as large.
+pub func:cells_from_sums = NIL(fixed uint64[]:sums, uint32[]:out) never fails {
+    if (sums.len != 2i64 * out.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < out.len) decreases (out.len - i) {
+        uint64:rb = (sums[2i64 * i] +% 8796093024256u64) >> 12u64;          // a half for each
+        uint64:ag = (sums[(2i64 * i) + 1i64] +% 8796093024256u64) >> 12u64;
+        out[i] = ((rb & 255u64) | ((ag & 255u64) << 8u64) | (((rb >> 32u64) & 255u64) << 16u64) | (((ag >> 32u64) & 255u64) << 24u64)) =>! uint32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Making it larger
+
+// Two colours of three cells, in 128ths, with 16 bits for each.
+func:between_three = uint32(uint32:a, uint32:b, uint32:c, uint32:p, uint32:q, uint32:r) pure never fails { pass ((a & RB) *% p) +% ((b & RB) *% q) +% ((c & RB) *% r); };
+func:apart = uint64(uint32:v) pure never fails { pass (((v => uint64) & 65535u64) | (((v => uint64) >> 16u64) << 32u64)); };
+
+// What the three cells next to a pixel count for it, in 128ths: those of a curve that has no corner anywhere.
+fixed uint32[12]:NEAR = [49u32, 78u32, 1u32, 25u32, 94u32, 9u32, 9u32, 94u32, 25u32, 1u32, 78u32, 49u32];
+
+// The pixels from (x0, y) on.
+pub func:backdrop_row = NIL(BackdropImage->:b, int64:x0, int64:y, uint32[]:out) never fails {
+    int64:w = b.cells.x1 - b.cells.x0;
+    int64:h = b.cells.y1 - b.cells.y0;
+    if ((w < 1i64) || (h < 1i64) || (b.pixels.count < w * h)) { pass NIL; }
+    int64:i = 0i64;
+    if (!(raw blur_is_reduced(b.sigma))) {
+        if ((y < b.cells.y0) || (y >= b.cells.y1) || (x0 < b.cells.x0) || (x0 + out.len > b.cells.x1)) { pass NIL; }
+        int64:from = ((y - b.cells.y0) * w) + (x0 - b.cells.x0);
+        while (i < out.len) decreases (out.len - i) { out[i] = b.pixels[from + i]; i = i + 1i64; }
+        pass NIL;
+    }
+    int64:row = ((2i64 * y) + 1i64) >> 3i64;
+    int64:k = 3i64 * (y & 3i64);
+    uint32:p = NEAR[k];
+    uint32:q = NEAR[k + 1i64];
+    uint32:r = NEAR[k + 2i64];
+    // Beyond the first and the last cell there is the same one again
+    int64:r0 = w * (raw low(raw high(row - 1i64 - b.cells.y0, 0i64), h - 1i64));
+    int64:r1 = w * (raw low(raw high(row - b.cells.y0, 0i64), h - 1i64));
+    int64:r2 = w * (raw low(raw high(row + 1i64 - b.cells.y0, 0i64), h - 1i64));
+    uint64[3]:rb = [];                  // the three columns that are nearest now
+    uint64[3]:ag = [];
+    int64:held = -9i64;
+    while (i < out.len) decreases (out.len - i) {
+        int64:x = x0 + i;
+        int64:column = ((2i64 * x) + 1i64) >> 3i64;
+        if (column != held) {
+            int64:j = 0i64;
+            if (column == held + 1i64) {
+                rb = [rb[1i64], rb[2i64], 0u64];
+                ag = [ag[1i64], ag[2i64], 0u64];
+                j = 2i64;
+            }
+            while (j < 3i64) decreases (3i64 - j) {
+                int64:c = raw low(raw high(column - 1i64 + j - b.cells.x0, 0i64), w - 1i64);
+                uint32:u = b.pixels[r0 + c];
+                uint32:v = b.pixels[r1 + c];
+                uint32:z = b.pixels[r2 + c];
+                rb[j] = raw apart(raw between_three(u, v, z, p, q, r));
+                ag[j] = raw apart(raw between_three(u >> 8u32, v >> 8u32, z >> 8u32, p, q, r));
+                j = j + 1i64;
+            }
+            held = column;
+        }
+        k = 3i64 * (x & 3i64);
+        uint64:a = NEAR[k] => uint64;
+        uint64:m = NEAR[k + 1i64] => uint64;
+        uint64:e = NEAR[k + 2i64] => uint64;
+        uint64:s = ((rb[0i64] *% a) +% (rb[1i64] *% m) +% (rb[2i64] *% e) +% 35184372097024u64) >> 14u64;
+        uint64:t = ((ag[0i64] *% a) +% (ag[1i64] *% m) +% (ag[2i64] *% e) +% 35184372097024u64) >> 14u64;
+        out[i] = ((s & 255u64) | ((t & 255u64) << 8u64) | (((s >> 32u64) & 255u64) << 16u64) | (((t >> 32u64) & 255u64) << 24u64)) =>! uint32;
+        i = i + 1i64;
+    }
+    pass NIL;
+};

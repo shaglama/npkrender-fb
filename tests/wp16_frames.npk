@@ -1,0 +1,48 @@
+mod:wp16_frames;
+
+use "../src/backends/headless_mem.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./batch.npk".*;
+use "./player.npk".*;
+use "./words.npk".*;
+
+// The case: the width, the height, the format and the pitch of a target in memory, and whether the frame is kept; then a script.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        HeadlessTarget:t = raw fb_create_headless(c.n[0i64], c.n[1i64], raw format_of(c.n[2i64]), c.n[3i64], DEFAULT_FB_LIMITS);
+        drop play(@t, c.n[4i64] != 0i64, b[0i64...c.to], c.from, @o);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -3,6 +3,7 @@ mod:scene;
 // A list of commands from the bytes that tests/scene.py writes.
 use "../src/contracts/pixel_scanout.npk".*;
 use "../src/contracts/primitives_fb.npk".*;
+use "../src/kernels/sparse_strips.npk".*;
 use "./words.npk".{get64};
 
 fixed int64:CMD_BYTES = 288i64;
@@ -56,7 +57,7 @@ pub func:gradient_at = FbGradient(fixed uint8[]:b, int64:at) never fails {
 };
 
 // Fills the list from `at` on. What is behind it.
-pub func:read_scene = int64(fixed uint8[]:b, int64:at, FbCmdList->:l) never fails {
+pub func:read_scene = int64(fixed uint8[]:b, int64:at, int64:width, int64:height, FbCmdList->:l) never fails {
     drop clear_cmds(l);
     int64:p = at;
     int64:n = raw get64(b, p);
@@ -71,6 +72,23 @@ pub func:read_scene = int64(fixed uint8[]:b, int64:at, FbCmdList->:l) never fail
     n = raw get64(b, p);
     p = p + 8i64;
     while (n > 0i64) decreases n { drop list_push(@l.round_clips, RoundClip{ box: raw rect_q6(b, p), radii: raw corners(b, p + 32i64) }); p = p + 64i64; n = n - 1i64; }
+    // Outlines, as strips for a target of any size
+    n = raw get64(b, p);
+    p = p + 8i64;
+    StripBuilder:s = raw strip_builder();
+    while (n > 0i64) decreases n {
+        int64:cmd = raw get64(b, p);
+        bool:even_odd = ((raw get64(b, p + 8i64)) != 0i64);
+        int64:k = raw get64(b, p + 16i64);
+        p = p + 24i64;
+        List<int64>:path = raw list_init::<int64>(k + 1i64);
+        while (k > 0i64) decreases k { drop list_push(@path, raw get64(b, p)); p = p + 8i64; k = k - 1i64; }
+        StripRange:r = raw flatten_path_to_strips_q6(@s, path[0i64...path.count], even_odd, RectPx{ x0: 0i64, y0: 0i64, x1: width, y1: height }, l);
+        l.cmds[cmd].from = r.from;
+        l.cmds[cmd].count = r.count;
+        l.cmds[cmd].box = RectQ6{ x0: r.bounds.x0 << 6i64, y0: r.bounds.y0 << 6i64, x1: r.bounds.x1 << 6i64, y1: r.bounds.y1 << 6i64 };
+        n = n - 1i64;
+    }
     pass p;
 };
 

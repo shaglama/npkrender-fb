@@ -1,0 +1,134 @@
+mod:atlas_shelf_fb;
+
+// Pages: large pictures that the caller fills with glyphs or colours and that commands take parts of. What lies where, and when a place may be used again, is the caller's business. An id says
+// which place in the list a page has, and which page it is that has it now, so that one that is gone is never mistaken for a newer one.
+use "../contracts/primitives_fb.npk".*;
+
+#[derive(Copy)]
+pub enum:FbError = {
+    None;
+    BadArgument;            // a size, a place or a row that makes no sense
+    TooLarge;               // more than FbLimits allows
+    NoSuchPage;
+    NotPremultiplied;       // a colour is larger than its alpha
+    BadCommands;            // a group that doesn't end, or a command that points to nothing
+    NoTarget;               // the system refused something: see the target
+};
+
+// Coverage; one for each of the three stripes of a pixel, as 0x00RRGGBB; or colours, multiplied by alpha.
+#[derive(Copy)]
+pub enum:FbPageFormat = { R8Unorm; LcdBgra8; Bgra8Premul; };
+
+#[derive(Copy)]
+pub struct:FbPageId = { int64:id; };
+pub fixed FbPageId:NO_PAGE = FbPageId{ id: 0i64 };
+
+pub struct:FbPage = {
+    int64:id;                   // 0 while the place is free
+    int64:times;                // how often it was given away
+    FbPageFormat:format;
+    int64:width; int64:height;
+    List<uint8>:cover;          // one of both has something in it
+    List<uint32>:colours;
+};
+
+pub struct:FbPages = { List<FbPage>:pages; int64:most; int64:most_side; };
+
+pub func:fb_pages = FbPages(FbLimits:l) never fails { pass FbPages{ pages: raw list_init::<FbPage>(4i64), most: l.max_pages, most_side: l.max_page_side }; };
+
+#[derive(Copy)]
+pub struct:FbPageResult = { FbError:err; FbPageId:page; };
+
+pub func:fb_page_create = FbPageResult(FbPages->:p, FbPageFormat:format, int64:width, int64:height) never fails {
+    if ((width < 1i64) || (height < 1i64)) { pass FbPageResult{ err: FbError.BadArgument, page: NO_PAGE }; }
+    if ((width > p.most_side) || (height > p.most_side)) { pass FbPageResult{ err: FbError.TooLarge, page: NO_PAGE }; }
+    int64:i = 0i64;
+    while (i < p.pages.count) decreases (p.pages.count - i) {
+        if (p.pages[i].id == 0i64) { break; }
+        i = i + 1i64;
+    }
+    if (i >= p.most) { pass FbPageResult{ err: FbError.TooLarge, page: NO_PAGE }; }
+    if (i == p.pages.count) {
+        drop list_push(@p.pages, FbPage{ id: 0i64, times: 0i64, format: format, width: 0i64, height: 0i64, cover: raw list_init::<uint8>(0i64), colours: raw list_init::<uint32>(0i64) });
+    }
+    int64:times = p.pages[i].times + 1i64;
+    int64:n = width * height;
+    int64:k = 0i64;
+    p.pages[i].times = times;
+    p.pages[i].id = (times << 16i64) | (i + 1i64);
+    p.pages[i].format = format;
+    p.pages[i].width = width;
+    p.pages[i].height = height;
+    if (format == FbPageFormat.R8Unorm) {
+        p.pages[i].cover = raw list_init::<uint8>(n);
+        while (k < n) decreases (n - k) { drop list_push(@p.pages[i].cover, 0u8); k = k + 1i64; }
+    } else {
+        p.pages[i].colours = raw list_init::<uint32>(n);
+        while (k < n) decreases (n - k) { drop list_push(@p.pages[i].colours, 0u32); k = k + 1i64; }
+    }
+    pass FbPageResult{ err: FbError.None, page: FbPageId{ id: p.pages[i].id } };
+};
+
+// The place of a page in the list, or -1 for one that isn't there any more.
+pub func:page_place = int64(FbPages->:p, int64:id) never fails {
+    int64:i = (id & 65535i64) - 1i64;
+    if ((i < 0i64) || (i >= p.pages.count)) { pass -1i64; }
+    pass (is (p.pages[i].id == id) : i : -1i64);
+};
+
+// Copies a rectangle of pixels into a page: a byte for each of a page of coverage, and four for each of the others, blue first. Rows are `stride` bytes apart. Nothing is written when anything
+// is wrong. What is drawn from the page has to be damaged by the caller.
+pub func:fb_page_write_rect = FbError(FbPages->:p, FbPageId:page, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) never fails {
+    int64:i = raw page_place(p, page.id);
+    if (i < 0i64) { pass FbError.NoSuchPage; }
+    int64:w = p.pages[i].width;
+    int64:h = p.pages[i].height;
+    FbPageFormat:f = p.pages[i].format;
+    if ((x < 0i64) || (y < 0i64) || (width < 0i64) || (height < 0i64) || (width > w) || (height > h) || (x > w - width) || (y > h - height)) { pass FbError.BadArgument; }
+    if ((width == 0i64) || (height == 0i64)) { pass FbError.None; }
+    int64:size = is (f == FbPageFormat.R8Unorm) : 1i64 : 4i64;
+    if ((stride < width * size) || (stride > 1073741824i64)) { pass FbError.BadArgument; }
+    if (((height - 1i64) * stride) + (width * size) > bytes.len) { pass FbError.BadArgument; }
+    int64:row = 0i64;
+    int64:k = 0i64;
+    if (f == FbPageFormat.Bgra8Premul) {
+        while (row < height) decreases (height - row) {
+            k = 0i64;
+            while (k < width) decreases (width - k) {
+                if (!(raw is_premultiplied(raw pixel_at(bytes, (row * stride) + (4i64 * k))))) { pass FbError.NotPremultiplied; }
+                k = k + 1i64;
+            }
+            row = row + 1i64;
+        }
+    }
+    row = 0i64;
+    while (row < height) decreases (height - row) {
+        int64:from = row * stride;
+        int64:to = ((y + row) * w) + x;
+        k = 0i64;
+        if (size == 1i64) {
+            uint8[]:d = p.pages[i].cover[to...(to + width)];
+            while (k < width) decreases (width - k) { d[k] = bytes[from + k]; k = k + 1i64; }
+        } else {
+            uint32[]:d = p.pages[i].colours[to...(to + width)];
+            while (k < width) decreases (width - k) { d[k] = raw pixel_at(bytes, from + (4i64 * k)); k = k + 1i64; }
+        }
+        row = row + 1i64;
+    }
+    pass FbError.None;
+};
+
+func:pixel_at = uint32(fixed uint8[]:b, int64:at) never fails {
+    fixed uint8[]:q = b[at...(at + 4i64)];
+    pass (q[0i64] => uint32) | ((q[1i64] => uint32) << 8u32) | ((q[2i64] => uint32) << 16u32) | ((q[3i64] => uint32) << 24u32);
+};
+
+// Afterwards commands that name the page draw nothing.
+pub func:fb_page_destroy = FbError(FbPages->:p, FbPageId:page) never fails {
+    int64:i = raw page_place(p, page.id);
+    if (i < 0i64) { pass FbError.NoSuchPage; }
+    p.pages[i].id = 0i64;
+    p.pages[i].cover = raw list_init::<uint8>(0i64);
+    p.pages[i].colours = raw list_init::<uint32>(0i64);
+    pass FbError.None;
+};
