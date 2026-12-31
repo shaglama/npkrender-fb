@@ -28,6 +28,7 @@ pub struct:FbRenderer = {
     DamageRing:ring;
     DirtyRegion:stale;              // what has to be drawn again
     DirtyRegion:changed;            // since the last frame that was shown
+    DirtyRegion:shown;              // what differs in the last frame that was shown from the one before: more than its damage where something is blurred
     List<uint32>:shadow;            // the frame, unless it isn't kept
     List<uint32>:band;              // a row of tiles, of the frame or of what is behind a layer
     List<uint32>:source;            // two pictures while something is blurred
@@ -45,7 +46,7 @@ pub struct:FbFrame = { FbError:err; FrameOutcome:outcome; };       // the outcom
 pub func:fb_renderer = FbRenderer(FbLimits:limits) never fails {
     pass FbRenderer{ width: 0i64, height: 0i64, limits: limits, quality: FbQuality.Full, counters: NO_COUNTS, cursor: raw soft_cursor(), painter: raw tile_painter(0i64, 0i64),
                      grid: raw tile_grid(), marked: raw tile_bits(0i64, 0i64), wanted: raw tile_bits(0i64, 0i64), behind: raw tile_bits(0i64, 0i64), ring: raw damage_ring(0i64, 0i64),
-                     stale: raw dirty_region(0i64, 0i64), changed: raw dirty_region(0i64, 0i64), shadow: raw list_init::<uint32>(1i64), band: raw list_init::<uint32>(1i64),
+                     stale: raw dirty_region(0i64, 0i64), changed: raw dirty_region(0i64, 0i64), shown: raw dirty_region(0i64, 0i64), shadow: raw list_init::<uint32>(1i64), band: raw list_init::<uint32>(1i64),
                      source: raw list_init::<uint32>(1i64), turned: raw list_init::<uint32>(1i64), sums: raw list_init::<uint64>(1i64), line: raw list_init::<uint32>(1i64), lines: raw blur_lines(), blank: true };
 };
 
@@ -520,6 +521,7 @@ pub func:fb_render_frame<T: FbTarget> = FbFrame(FbRenderer->:r, FbPages->:pages,
     FrameOutcome:o = raw t.show(@r.changed);
     if (o == FrameOutcome.Presented) {
         drop ring_shown(@r.ring);
+        drop copy_damage(@r.shown, @r.changed);
         drop clear_damage(@r.changed);
     }
     r.counters.present_ns = r.counters.put_ns + (raw now_ns()) - drawn;

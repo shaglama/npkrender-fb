@@ -6,7 +6,7 @@ use "./batch.npk".*;
 use "./words.npk".*;
 
 // Each case is a path. n[0]: 1 for the even-odd rule, 2 for no picture. n[1] to n[4] are the clip, and n[5] how far around it the picture goes. The answer is whether it went well, how many
-// strips and bytes of coverage there are, and the coverage of the pixels, once by rectangles and once by tiles: their kinds and pixels.
+// strips and bytes of coverage there are, whether parts lie over each other, and the coverage of the pixels, once by rectangles and once by tiles: their kinds and pixels.
 func:run = NIL(string:path) never fails {
     FileBytes:file = raw load_file(path);
     fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
@@ -48,7 +48,7 @@ func:run = NIL(string:path) never fails {
             }
         }
         drop put64(@o, r.bounds.x0); drop put64(@o, r.bounds.y0); drop put64(@o, r.bounds.x1); drop put64(@o, r.bounds.y1);
-        drop answer(is (r.ok) : 1i64 : 0i64, r.count, l.coverage.count - before, 0i64, o.bytes[0i64...o.n]);
+        drop answer(is (r.ok) : 1i64 : 0i64, r.count, l.coverage.count - before, is (r.overlaps) : 1i64 : 0i64, o.bytes[0i64...o.n]);
         at = c.to;
     }
     pass NIL;

@@ -37,10 +37,13 @@ pub struct:StripBuilder = {
     RectPx:clip;
     bool:full;
     int64:last;                     // the key of the cell that was written last, or -1
+    int64:most; int64:least;        // how often the outline goes around a pixel, with 8 fractional bits
+    int64:highest; int64:lowest;    // and how often at most around a part of one, if what is in it comes in the worst order
 };
 
 pub func:strip_builder = StripBuilder() never fails {
-    pass StripBuilder{ cells: raw list_init::<Cell>(128i64), spare: raw list_init::<Cell>(1i64), rows: raw list_init::<int64>(64i64), clip: NO_PIXELS, full: false, last: -1i64 };
+    pass StripBuilder{ cells: raw list_init::<Cell>(128i64), spare: raw list_init::<Cell>(1i64), rows: raw list_init::<int64>(64i64), clip: NO_PIXELS, full: false, last: -1i64,
+                       most: 0i64, least: 0i64, highest: 0i64, lowest: 0i64 };
 };
 
 func:low = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
@@ -51,7 +54,8 @@ func:add_cell = NIL(StripBuilder->:b, int64:row, int64:x, int64:cover, int64:are
     if ((cover == 0i64) && (area == 0i64)) { pass NIL; }
     int64:key = ((row - b.clip.y0) << 32i64) + (x - b.clip.x0);
     int64:n = b.cells.count;
-    if ((key == b.last) && (n > 0i64)) {
+    // What goes up and what goes down in a pixel stay apart, so that one sees where parts lie over each other
+    if ((key == b.last) && (n > 0i64) && ((cover < 0i64) == (b.cells[raw high(n - 1i64, 0i64)].cover < 0i32))) {
         Cell:c = b.cells[n - 1i64];
         b.cells[n - 1i64] = Cell{ key: key, cover: ((c.cover => int64) + cover) =>! int32, area: ((c.area => int64) + area) =>! int32 };
         pass NIL;
@@ -358,8 +362,10 @@ func:coverage_of = int64(int64:area, bool:even_odd) pure never fails {
     pass ((v * 255i64) + 65536i64) >> 17i64;
 };
 
+// Not ok when the outline has too many pixels on its edges. `overlaps`: parts of it lie over each other, or go against each other. Where edges of both cross a pixel, what they cover is added up, which can be
+// too much or too little: whoever minds draws it larger and makes that smaller.
 #[derive(Copy)]
-pub struct:StripRange = { bool:ok; int64:from; int64:count; RectPx:bounds; };       // not ok when the outline has too many pixels on its edges
+pub struct:StripRange = { bool:ok; int64:from; int64:count; RectPx:bounds; bool:overlaps; };
 
 // Makes the clip as high as what the cells touch, in whole groups of four rows.
 func:leave_empty_rows = NIL(StripBuilder->:b) never fails {
@@ -385,7 +391,7 @@ func:leave_empty_rows = NIL(StripBuilder->:b) never fails {
 // Makes the strips of an outline inside of a clip, behind those that the list has.
 pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:path, bool:even_odd, RectPx:clip, FbCmdList->:out) never fails {
     int64:first = out.strips.count;
-    StripRange:r = StripRange{ ok: true, from: first, count: 0i64, bounds: NO_PIXELS };
+    StripRange:r = StripRange{ ok: true, from: first, count: 0i64, bounds: NO_PIXELS, overlaps: false };
     RectPx:c = raw common_pixels(clip, ALL_PIXELS);
     if (raw pixels_are_empty(c)) { pass r; }
     // Four rows together
@@ -393,6 +399,10 @@ pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:
     b.clip = c;
     b.full = false;
     b.last = -1i64;
+    b.most = 0i64;
+    b.least = 0i64;
+    b.highest = 0i64;
+    b.lowest = 0i64;
     drop list_clear(@b.cells);
     drop add_path(b, path);
     if (b.full) {
@@ -414,6 +424,9 @@ pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:
         row = row + 4i64;
     }
     r.count = out.strips.count - first;
+    // A little more than once around is only what was rounded. Parts that lie over each other within one pixel never add up to more than that: they show in what goes up there, or down in an outline
+    // that goes around the other way
+    r.overlaps = ((b.most > 264i64) || (b.least < -264i64) || ((b.most > 8i64) && (b.least < -8i64)) || ((b.least >= -8i64) && (b.highest > 264i64)) || ((b.most <= 8i64) && (b.lowest < -264i64)));
     if (r.count == 0i64) { r.bounds = NO_PIXELS; }
     pass r;
 };
@@ -488,14 +501,21 @@ func:make_strips = NIL(StripBuilder->:b, FbCmdList->:out, int64:row, int64:rows,
         while (k < 4i64) decreases (4i64 - k) {
             int64:sum = cover[k];
             int64:area = 0i64;
+            int64:up = sum;
+            int64:down = sum;
             while (at[k] < stop[k]) decreases (stop[k] - at[k]) {
                 Cell:c = b.cells[at[k]];
                 if ((c.key & 4294967295i64) != x) { break; }
                 sum = sum + (c.cover => int64);
+                if (c.cover > 0i32) { up = up + (c.cover => int64); } else { down = down + (c.cover => int64); }
                 area = area + (c.area => int64);
                 at[k] = at[k] + 1i64;
             }
             cover[k] = sum;
+            if (sum > b.most) { b.most = sum; }
+            if (sum < b.least) { b.least = sum; }
+            if (up > b.highest) { b.highest = up; }
+            if (down < b.lowest) { b.lowest = down; }
             here[k] = raw coverage_of((sum * 512i64) - area, even_odd);
             k = k + 1i64;
         }

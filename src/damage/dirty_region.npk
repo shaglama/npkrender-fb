@@ -21,6 +21,15 @@ pub func:dirty_region = DirtyRegion(int64:width, int64:height) never fails { pas
 
 pub func:clear_damage = NIL(DirtyRegion->:d) never fails { d.count = 0i64; pass NIL; };
 
+pub func:copy_damage = NIL(DirtyRegion->:to, DirtyRegion->:from) never fails {
+    to.width = from.width;
+    to.height = from.height;
+    to.count = from.count;
+    int64:i = 0i64;
+    while (i < from.count) decreases (from.count - i) { to.rects[i] = from.rects[i]; i = i + 1i64; }
+    pass NIL;
+};
+
 func:area = int64(RectPx:r) pure never fails { pass (is (raw pixels_are_empty(r)) : 0i64 : (r.x1 - r.x0) * (r.y1 - r.y0)); };
 
 func:around = RectPx(RectPx:a, RectPx:b) pure never fails {

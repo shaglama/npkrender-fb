@@ -114,6 +114,41 @@ for i in range(12):
     true = max(true, float(np.abs(mask - counted).max()))
 assert true < 5, true
 
+# --- Parts that lie over each other are said to
+def overlaps(seed: int) -> tuple[int, int, float, int]:
+    """What isn't said to have any is what the same sum says of 256 parts of every pixel. Small shapes, whose parts are thinner than a pixel. Only where two parts smaller than one go around it in opposite directions
+    nothing shows that"""
+    global rng
+    rng = random.Random(seed)
+    paths = []
+    for _ in range(60):
+        x, y, reach = rng.uniform(4, 28), rng.uniform(4, 28), rng.choice((0.7, 2, 6, 15))
+        path = [(MOVE, x, y)]
+        for _ in range(rng.randrange(2, 6)):
+            kind = rng.choice((LINE, LINE, QUAD, CUBIC))
+            path.append((kind, *(v + rng.uniform(-reach, reach) * rng.choice((1, 1, 0.1)) for _ in range({LINE: 1, QUAD: 2, CUBIC: 3}[kind]) for v in (x, y))))
+        paths.append(path + [(CLOSE,)])
+    clip, most, said, missed = (0, 0, 32, 32), 0.0, 0, 0
+    for i, (path, (good, _, _, some, data)) in enumerate(zip(paths, program.batch([], [(i & 1, *clip, 0, packed(p)) for i, p in enumerate(paths)]))):
+        assert good
+        said += some
+        if not some:
+            mask = np.frombuffer(data, np.uint8, 1024).reshape(32, 32)
+            fine = by_rule(summed([8 * p for p in lines(path)], 0, 0, 256, 256), i & 1).reshape(32, 8, 32, 8).mean(axis=(1, 3))
+            off = np.abs(mask - fine)
+            missed += int((off > 12).any())
+            assert (off > 12).sum() <= 3, (path, i & 1, off.max())
+            most = max(most, float(off[off <= 12].max()))
+    return said, len(paths), most, missed
+
+
+crossed = spread(overlaps, list(range(24)))
+assert sum(r[3] for r in crossed) <= 0.05 * sum(r[1] for r in crossed), crossed
+around = [(32 + 20.2 * math.cos(a), 30 + 20.2 * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 60)[:-1]]
+simple = [[(MOVE, *around[0]), *((LINE, *p) for p in around[1::k]), (CLOSE,)] for k in (1, 7, 20)]
+simple += [[(MOVE, 5, 5), (LINE, 5.4, 5), (LINE, 5.4, 50), (LINE, 5, 50)], [(MOVE, 9, 9), (LINE, 9, 40), (LINE, 40, 40), (LINE, 40, 9), (CLOSE,), (MOVE, 12, 12), (LINE, 30, 12), (LINE, 30, 30), (LINE, 12, 30)]]
+assert not any(a[3] for a in program.batch([], [(2, *CLIP, 0, packed(p)) for p in simple]))         # nothing is drawn finer for nothing
+
 # --- What costs little: whole rows are no pixels
 big = [(MOVE, 0, 0), (LINE, 4000, 0), (LINE, 4000, 4000), (LINE, 0, 4000)]
 [(good, strips, coverage, _, _)] = program.batch([], [(2, 0, 0, 1920, 1080, packed(big))])
@@ -147,4 +182,4 @@ assert good == 0
 program.run()
 program.no_floats()
 print(f"WP-09 PASS: {100 * 24} outlines have the areas that they should, within {max(r[0] for r in results):.1f} of 255 in any pixel and {max(r[1] for r in results):.2f} on average, simple ones within "
-      f"{true:.1f} of what 4096 points in each pixel say; {len(cases) + exact} of any size end")
+      f"{true:.1f} of what 4096 points in each pixel say; {sum(r[0] for r in crossed)} of {sum(r[1] for r in crossed)} small ones have parts over each other, and but for {sum(r[3] for r in crossed)} the others are within {max(r[2] for r in crossed):.1f}; {len(cases) + exact} of any size end")
