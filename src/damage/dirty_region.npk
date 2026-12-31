@@ -1,0 +1,259 @@
+mod:dirty_region;
+
+// What has changed. A frame's damage is a list of up to 16 rectangles, which the window system or the screen is told; for drawing it is a bit for each tile of 16 x 16 pixels, and those of the
+// last frames are kept, because a buffer that comes back shows what was drawn some frames ago.
+use "../contracts/pixel_scanout.npk".*;
+use "../contracts/primitives_fb.npk".*;
+
+pub fixed int64:TILE = 16i64;           // pixels, in both directions
+pub fixed int64:TILE_SHIFT = 4i64;
+pub fixed int64:MOST_RECTS = 16i64;
+fixed int64:SLACK = 1024i64;            // pixels that may be drawn for nothing for one rectangle less
+pub fixed int64:REMEMBERED = 2i64;      // frames before this one: a buffer may be three frames old
+
+pub struct:DirtyRegion = {
+    int64:width; int64:height;          // of the target
+    RectPx[16]:rects;
+    int64:count;
+};
+
+pub func:dirty_region = DirtyRegion(int64:width, int64:height) never fails { pass DirtyRegion{ width: width, height: height, rects: [], count: 0i64 }; };
+
+pub func:clear_damage = NIL(DirtyRegion->:d) never fails { d.count = 0i64; pass NIL; };
+
+func:area = int64(RectPx:r) pure never fails { pass (is (raw pixels_are_empty(r)) : 0i64 : (r.x1 - r.x0) * (r.y1 - r.y0)); };
+
+func:around = RectPx(RectPx:a, RectPx:b) pure never fails {
+    pass RectPx{ x0: is (a.x0 < b.x0) : a.x0 : b.x0, y0: is (a.y0 < b.y0) : a.y0 : b.y0, x1: is (a.x1 > b.x1) : a.x1 : b.x1, y1: is (a.y1 > b.y1) : a.y1 : b.y1 };
+};
+
+func:take_out = NIL(DirtyRegion->:d, int64:i) never fails {
+    d.count = d.count - 1i64;
+    d.rects[i] = d.rects[d.count];
+    pass NIL;
+};
+
+// Adds a rectangle. Two become the one around both when that has not many more pixels than they have together, or when there is no place for another.
+pub func:add_damage = NIL(DirtyRegion->:d, RectPx:r) never fails {
+    RectPx:n = raw common_pixels(r, RectPx{ x0: 0i64, y0: 0i64, x1: d.width, y1: d.height });
+    if (raw pixels_are_empty(n)) { pass NIL; }
+    int64:i = 0i64;
+    // Every time that one is taken out, those before it are looked at again: there are at most 16 of them, and one less each time
+    int64:left = (MOST_RECTS + 1i64) * (MOST_RECTS + 1i64);
+    while ((i < d.count) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        RectPx:u = raw around(n, d.rects[i]);
+        if ((raw area(u)) <= (raw area(n)) + (raw area(d.rects[i])) + SLACK) {
+            n = u;
+            drop take_out(d, i);
+            i = 0i64;
+        } else { i = i + 1i64; }
+    }
+    if (d.count >= MOST_RECTS) {
+        // The one that grows least
+        int64:best = 0i64;
+        int64:least = 9223372036854775807i64;
+        i = 0i64;
+        while (i < d.count) decreases (d.count - i) {
+            int64:more = (raw area(raw around(n, d.rects[i]))) - (raw area(d.rects[i]));
+            if (more < least) {
+                least = more;
+                best = i;
+            }
+            i = i + 1i64;
+        }
+        d.rects[best] = raw around(n, d.rects[best]);
+        pass NIL;
+    }
+    d.rects[d.count] = n;
+    d.count = d.count + 1i64;
+    pass NIL;
+};
+
+pub func:damage_everything = NIL(DirtyRegion->:d) never fails {
+    d.count = 0i64;
+    drop add_damage(d, RectPx{ x0: 0i64, y0: 0i64, x1: d.width, y1: d.height });
+    pass NIL;
+};
+
+// The rectangle around all damage.
+pub func:damage_bounds = RectPx(DirtyRegion->:d) never fails {
+    if (d.count == 0i64) { pass NO_PIXELS; }
+    RectPx:r = d.rects[0i64];
+    int64:i = 1i64;
+    while (i < d.count) decreases (d.count - i) { r = raw around(r, d.rects[i]); i = i + 1i64; }
+    pass r;
+};
+
+// A bit for each 64th of the target, eight in a row: a first look at whether anything is damaged somewhere.
+pub func:macro_mask = uint64(DirtyRegion->:d) never fails {
+    uint64:m = 0u64;
+    if ((d.width < 1i64) || (d.height < 1i64)) { pass m; }
+    int64:i = 0i64;
+    while (i < d.count) decreases (d.count - i) {
+        RectPx:r = d.rects[i];
+        int64:y = (r.y0 * 8i64) / d.height;
+        while ((y < 8i64) && (y * d.height < r.y1 * 8i64)) decreases (8i64 - y) {
+            int64:x = (r.x0 * 8i64) / d.width;
+            while ((x < 8i64) && (x * d.width < r.x1 * 8i64)) decreases (8i64 - x) {
+                m = m | (1u64 << (((y * 8i64) + x) =>! uint64));
+                x = x + 1i64;
+            }
+            y = y + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass m;
+};
+
+// --- Tiles
+
+// A bit for each tile of a target. Each row of tiles begins with a new word.
+pub struct:TileBits = { int64:width; int64:height; int64:columns; int64:rows; int64:stride; List<uint64>:words; };
+
+pub func:tile_bits = TileBits(int64:width, int64:height) never fails {
+    int64:columns = (width + TILE - 1i64) >> TILE_SHIFT;
+    int64:rows = (height + TILE - 1i64) >> TILE_SHIFT;
+    int64:stride = (columns + 63i64) >> 6i64;
+    TileBits:t = TileBits{ width: width, height: height, columns: columns, rows: rows, stride: stride, words: raw list_init::<uint64>(stride * rows) };
+    while (t.words.count < stride * rows) decreases ((stride * rows) - t.words.count) { drop list_push(@t.words, 0u64); }
+    pass t;
+};
+
+pub func:clear_tiles = NIL(TileBits->:t) never fails {
+    int64:i = 0i64;
+    while (i < t.words.count) decreases (t.words.count - i) { t.words[i] = 0u64; i = i + 1i64; }
+    pass NIL;
+};
+
+fixed uint64:ALL_BITS = 0u64 -% 1u64;
+
+// The bits from `from` to before `to`, of the 64 of one word.
+func:bits_between = uint64(int64:from, int64:to) pure never fails {
+    if (to <= from) { pass 0u64; }
+    uint64:up = is (to >= 64i64) : ALL_BITS : (1u64 << (to =>! uint64)) - 1u64;
+    pass (up & (ALL_BITS << (from =>! uint64)));
+};
+
+// Marks the tiles that a rectangle touches.
+pub func:mark_tiles = NIL(TileBits->:t, RectPx:r) never fails {
+    if (raw pixels_are_empty(r)) { pass NIL; }
+    int64:x0 = raw tile_from(r.x0, t.columns);
+    int64:x1 = raw tile_from(r.x1 + TILE - 1i64, t.columns);
+    int64:y = raw tile_from(r.y0, t.rows);
+    int64:y1 = raw tile_from(r.y1 + TILE - 1i64, t.rows);
+    while (y < y1) decreases (y1 - y) {
+        int64:w = x0 >> 6i64;
+        while (w << 6i64 < x1) decreases (x1 - w) {
+            int64:first = w << 6i64;
+            t.words[(y * t.stride) + w] = t.words[(y * t.stride) + w] | (raw bits_between(is (x0 > first) : x0 - first : 0i64, x1 - first));
+            w = w + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:tile_from = int64(int64:pixel, int64:most) pure never fails {
+    int64:v = pixel >> TILE_SHIFT;
+    pass (is (v < 0i64) : 0i64 : (is (v > most) : most : v));
+};
+
+pub func:mark_everything = NIL(TileBits->:t) never fails {
+    drop mark_tiles(t, RectPx{ x0: 0i64, y0: 0i64, x1: t.columns << TILE_SHIFT, y1: t.rows << TILE_SHIFT });
+    pass NIL;
+};
+
+pub func:mark_region = NIL(TileBits->:t, DirtyRegion->:d) never fails {
+    int64:i = 0i64;
+    while (i < d.count) decreases (d.count - i) { drop mark_tiles(t, d.rects[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:tile_is_marked = bool(TileBits->:t, int64:column, int64:row) never fails {
+    if ((column < 0i64) || (row < 0i64) || (column >= t.columns) || (row >= t.rows)) { pass false; }
+    pass (((t.words[(row * t.stride) + (column >> 6i64)] >> ((column & 63i64) =>! uint64)) & 1u64) != 0u64);
+};
+
+pub func:marked_tiles = int64(TileBits->:t) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < t.words.count) decreases (t.words.count - i) {
+        uint64:w = t.words[i];
+        int64:k = 64i64;
+        while ((w != 0u64) && (k > 0i64)) decreases k {
+            w = w & (w - 1u64);
+            n = n + 1i64;
+            k = k - 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass n;
+};
+
+// --- Frames
+
+// The tiles that changed in this frame and in the two before it.
+pub struct:DamageRing = {
+    int64:width; int64:height;
+    TileBits:now;                   // of the frame that is being drawn, and of all that were drawn since the last that was shown
+    List<uint64>:before;            // of those before it, REMEMBERED times as many words
+    int64:newest;                   // which of them is the last one
+    int64:known;                    // how many of them there are
+};
+
+pub func:damage_ring = DamageRing(int64:width, int64:height) never fails {
+    DamageRing:g = DamageRing{ width: width, height: height, now: raw tile_bits(width, height), before: raw list_init::<uint64>(1i64), newest: 0i64, known: 0i64 };
+    int64:n = REMEMBERED * g.now.words.count;
+    while (g.before.count < n) decreases (n - g.before.count) { drop list_push(@g.before, 0u64); }
+    pass g;
+};
+
+pub func:ring_damage = NIL(DamageRing->:g, DirtyRegion->:d) never fails {
+    int64:i = 0i64;
+    while (i < d.count) decreases (d.count - i) { drop mark_tiles(@g.now, d.rects[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// The tiles that have to be made new in a buffer that shows what was drawn `age` frames ago. Its contents are not known at age 0, or when that is longer ago than is remembered.
+pub func:union_damage_by_buffer_age = NIL(DamageRing->:g, int64:age, TileBits->:out) never fails {
+    int64:n = g.now.words.count;
+    if (out.words.count != n) { pass NIL; }
+    if ((age < 1i64) || (age > g.known + 1i64)) {
+        drop mark_everything(out);
+        pass NIL;
+    }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint64:w = g.now.words[i];
+        int64:k = 0i64;
+        while (k < age - 1i64) decreases (age - 1i64 - k) {
+            int64:at = (g.newest + REMEMBERED - k) % REMEMBERED;
+            w = w | g.before[(at * n) + i];
+            k = k + 1i64;
+        }
+        out.words[i] = w;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The frame was shown: what it changed is a frame ago now. For a frame that wasn't, nothing is called, and its damage counts for the next one.
+pub func:ring_shown = NIL(DamageRing->:g) never fails {
+    int64:n = g.now.words.count;
+    g.newest = (g.newest + 1i64) % REMEMBERED;
+    if (g.known < REMEMBERED) { g.known = g.known + 1i64; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        g.before[(g.newest * n) + i] = g.now.words[i];
+        g.now.words[i] = 0u64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Nothing is known of what any buffer shows, as after a change of its size or when another program has used the screen.
+pub func:ring_forget = NIL(DamageRing->:g) never fails {
+    g.known = 0i64;
+    pass NIL;
+};

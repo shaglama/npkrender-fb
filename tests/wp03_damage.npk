@@ -1,0 +1,163 @@
+mod:wp03_damage;
+
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/damage/dirty_region.npk".*;
+use "../src/damage/tile_binner.npk".*;
+use "./batch.npk".*;
+use "./scene.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:rect_at = RectPx(fixed uint8[]:b, int64:at) never fails {
+    pass RectPx{ x0: raw get64(b, at), y0: raw get64(b, at + 8i64), x1: raw get64(b, at + 16i64), y1: raw get64(b, at + 24i64) };
+};
+
+func:put_tiles = NIL(Out->:o, TileBits->:t) never fails {
+    int64:i = 0i64;
+    while (i < t.words.count) decreases (t.words.count - i) { drop put64(o, t.words[i] =>! int64); i = i + 1i64; }
+    pass NIL;
+};
+
+// 1: rectangles, and the damage that they make in a target of n[1] x n[2]. The rectangles that are left, the mask of 64ths, and the tiles.
+func:do_region = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    DirtyRegion:d = raw dirty_region(c.n[1i64], c.n[2i64]);
+    int64:at = c.from;
+    while (at + 32i64 <= c.to) decreases (c.to - at) { drop add_damage(@d, raw rect_at(b, at)); at = at + 32i64; }
+    int64:i = 0i64;
+    while (i < d.count) decreases (d.count - i) {
+        drop put64(o, d.rects[i].x0); drop put64(o, d.rects[i].y0); drop put64(o, d.rects[i].x1); drop put64(o, d.rects[i].y1);
+        i = i + 1i64;
+    }
+    TileBits:t = raw tile_bits(c.n[1i64], c.n[2i64]);
+    drop mark_region(@t, @d);
+    drop put_tiles(o, @t);
+    drop answer(d.count, (raw macro_mask(@d)) =>! int64, raw marked_tiles(@t), t.columns, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 2: frames. Each begins with whether it is shown, the age of its buffer, whether everything is forgotten before, and how many rectangles follow. The tiles to make new, for each.
+func:do_frames = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    DamageRing:g = raw damage_ring(c.n[1i64], c.n[2i64]);
+    TileBits:t = raw tile_bits(c.n[1i64], c.n[2i64]);
+    int64:at = c.from;
+    while (at < c.to) decreases (c.to - at) {
+        DirtyRegion:d = raw dirty_region(c.n[1i64], c.n[2i64]);
+        if ((raw get64(b, at + 16i64)) != 0i64) { drop ring_forget(@g); }
+        int64:n = raw get64(b, at + 24i64);
+        int64:p = at + 32i64;
+        while (n > 0i64) decreases n { drop add_damage(@d, raw rect_at(b, p)); p = p + 32i64; n = n - 1i64; }
+        drop ring_damage(@g, @d);
+        drop union_damage_by_buffer_age(@g, raw get64(b, at + 8i64), @t);
+        drop put_tiles(o, @t);
+        if ((raw get64(b, at)) != 0i64) { drop ring_shown(@g); }
+        at = p;
+    }
+    drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// 3: the lists of all tiles of a scene, in the rows n[3] to n[4], with rectangles of damage before it: how many, and these.
+func:do_bin = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    DirtyRegion:d = raw dirty_region(c.n[1i64], c.n[2i64]);
+    int64:n = raw get64(b, c.from);
+    int64:p = c.from + 8i64;
+    while (n > 0i64) decreases n { drop add_damage(@d, raw rect_at(b, p)); p = p + 32i64; n = n - 1i64; }
+    TileBits:t = raw tile_bits(c.n[1i64], c.n[2i64]);
+    drop mark_region(@t, @d);
+    FbCmdList:l = raw cmd_list();
+    discard(raw read_scene(b, p, @l));
+    TileGrid16:g = raw tile_grid();
+    bool:good = raw match_groups(@g, @l, 32i64);
+    if (good) {
+        good = raw bin_primitives_with_occlusion(@g, @l, @t, c.n[3i64], c.n[4i64]);
+        int64:y = 0i64;
+        while (y < t.rows) decreases (t.rows - y) {
+            int64:x = 0i64;
+            while (x < t.columns) decreases (t.columns - x) {
+                int64:k = raw first_node(@g, x, y);
+                while (k >= 0i64) unbounded {
+                    drop put64(o, g.nodes[k].cmd => int64);
+                    k = g.nodes[k].next => int64;
+                }
+                drop put64(o, -1i64);
+                x = x + 1i64;
+            }
+            y = y + 1i64;
+        }
+    }
+    drop answer(is (good) : 1i64 : 0i64, g.culled, g.nodes.count, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        pick (c.n[0i64]) {
+            (1i64) { drop do_region(b, c, @o); },
+            (2i64) { drop do_frames(b, c, @o); },
+            (*)    { drop do_bin(b, c, @o); }
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:any_pixel = int64() never fails { pass (raw veil_any(3i64)); };
+
+pub func:proof_damage = int32() never fails {
+    DirtyRegion:d = raw dirty_region(100i64, 90i64);
+    drop add_damage(@d, RectPx{ x0: raw any_pixel(), y0: raw any_pixel(), x1: raw any_pixel(), y1: raw any_pixel() });
+    drop add_damage(@d, RectPx{ x0: raw any_pixel(), y0: raw any_pixel(), x1: raw any_pixel(), y1: raw any_pixel() });
+    discard(raw macro_mask(@d));
+    discard(raw damage_bounds(@d));
+    pass 0i32;
+};
+
+pub func:proof_bounds = int32() never fails {
+    FbPrimCmd:c = NO_CMD;
+    c.box = RectQ6{ x0: raw any_pixel(), y0: raw any_pixel(), x1: raw any_pixel(), y1: raw any_pixel() };
+    c.sigma = raw any_pixel();
+    c.spread = raw any_pixel();
+    c.dx = raw any_pixel();
+    c.dy = raw any_pixel();
+    discard(raw cmd_bounds(c));
+    c.kind = FbPrimKind.BoxShadowLut;
+    discard(raw cmd_bounds(c));
+    discard(raw validate_scanout_geometry(raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel(), raw any_pixel()));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit (raw proof_damage()) + (raw proof_bounds());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

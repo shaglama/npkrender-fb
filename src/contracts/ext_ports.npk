@@ -1,0 +1,4 @@
+mod:ext_ports;
+
+// The only file that knows npkimg, which has to be checked out next to this repository: the light of the 256 values of sRGB, and the way back.
+pub use "../../../npkimg/src/color/srgb_lut.npk".{SRGB8_TO_LINEAR_Q16, linear_q16_to_srgb8};

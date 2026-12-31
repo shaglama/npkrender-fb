@@ -1,0 +1,214 @@
+mod:tile_binner;
+
+// Which commands each tile needs. Commands are gone through from the front to the back, so that one that covers a tile completely ends the list of that tile.
+use "../contracts/primitives_fb.npk".*;
+use "./dirty_region.npk".*;
+
+#[derive(Copy)]
+pub struct:TileNode = { int32:cmd; int32:next; };       // -1 for none
+
+fixed int64:MOST_NODES = 8388608i64;
+
+pub struct:TileGrid16 = {
+    int64:columns;
+    int64:row_from; int64:row_to;   // the rows of tiles that have been looked at
+    List<int32>:heads;              // the node of the backmost command of each of their tiles, or -1
+    List<uint8>:closed;             // 1 when nothing farther back is needed
+    List<TileNode>:nodes;
+    List<RectPx>:clips;             // what is left of the clip of each command after those of the groups around it
+    List<int64>:mates;              // for a command that opens or closes a group, the other one, and -1 for one that has none
+    List<int64>:groups;             // those that are open
+    List<int32>:depths;             // how many groups are around a command
+    int64:culled;                   // how many commands were left out in tiles that they touch
+};
+
+pub func:tile_grid = TileGrid16() never fails {
+    pass TileGrid16{ columns: 0i64, row_from: 0i64, row_to: 0i64, heads: raw list_init::<int32>(64i64), closed: raw list_init::<uint8>(64i64), nodes: raw list_init::<TileNode>(256i64),
+                     clips: raw list_init::<RectPx>(16i64), mates: raw list_init::<int64>(16i64), groups: raw list_init::<int64>(8i64), depths: raw list_init::<int32>(16i64), culled: 0i64 };
+};
+
+pub func:opens_group = bool(FbPrimKind:k) pure never fails { pass ((k == FbPrimKind.PushClip) || (k == FbPrimKind.PushLayer) || (k == FbPrimKind.PushMask)); };
+
+// How far the blur of a shadow reaches: three times sigma, and one pixel for what is rounded.
+pub func:shadow_reach = int64(int64:sigma) pure never fails { pass (3i64 * (raw clamp_coord(is (sigma > 0i64) : sigma : 0i64))) + 64i64; };
+
+// The pixels that a command may change, without its clip.
+pub func:cmd_bounds = RectPx(FbPrimCmd:c) pure never fails {
+    pick (c.kind) {
+        (FbPrimKind.BoxShadowLut) {
+            if (c.inset) { pass (raw pixels_of(c.box)); }
+            int64:more = (raw shadow_reach(c.sigma)) + (raw clamp_coord(c.spread));
+            int64:dx = raw clamp_coord(c.dx);
+            int64:dy = raw clamp_coord(c.dy);
+            pass (raw pixels_of(RectQ6{ x0: (raw clamp_coord(c.box.x0)) + dx - more, y0: (raw clamp_coord(c.box.y0)) + dy - more, x1: (raw clamp_coord(c.box.x1)) + dx + more,
+                                        y1: (raw clamp_coord(c.box.y1)) + dy + more }));
+        },
+        (FbPrimKind.PushLayer, FbPrimKind.PushMask, FbPrimKind.Pop) { pass ALL_PIXELS; },
+        (FbPrimKind.ScrollRect) { pass NO_PIXELS; },
+        (*) { pass (raw pixels_of(c.box)); }
+    }
+};
+
+// The whole pixels inside of a box.
+func:pixels_inside = RectPx(int64:x0, int64:y0, int64:x1, int64:y1) pure never fails {
+    pass RectPx{ x0: ((raw clamp_coord(x0)) + 63i64) >> 6i64, y0: ((raw clamp_coord(y0)) + 63i64) >> 6i64, x1: (raw clamp_coord(x1)) >> 6i64, y1: (raw clamp_coord(y1)) >> 6i64 };
+};
+
+func:larger = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+
+func:contains = bool(RectPx:r, RectPx:t) pure never fails { pass ((r.x0 <= t.x0) && (r.y0 <= t.y0) && (r.x1 >= t.x1) && (r.y1 >= t.y1)); };
+
+// What a command certainly covers with opaque pixels: two rectangles, both within its box.
+#[derive(Copy)]
+struct:Core = { RectPx:wide; RectPx:high; };
+
+func:opaque_core = Core(FbCmdList->:l, FbPrimCmd:c) never fails {
+    Core:none = Core{ wide: NO_PIXELS, high: NO_PIXELS };
+    if (c.round_clip >= 0i64) { pass none; }
+    if (c.kind == FbPrimKind.AtlasBlit) {
+        if ((!c.no_alpha) || (c.opacity < 255i64)) { pass none; }
+    }
+    else if ((c.kind == FbPrimKind.OpaqueRect) || ((c.kind == FbPrimKind.RRectSdf) && (!c.inset))) {
+        bool:solid = ((c.color >> 24u32) == 255u32);
+        if (c.paint == FbPaint.Gradient) {
+            solid = false;
+            if ((c.gradient >= 0i64) && (c.gradient < l.gradients.count)) { solid = l.gradients[c.gradient].no_alpha; }
+        }
+        if (!solid) { pass none; }
+    }
+    else { pass none; }
+    RectQ6:b = c.box;
+    if (c.kind == FbPrimKind.OpaqueRect) {
+        RectPx:all = raw pixels_inside(b.x0, b.y0, b.x1, b.y1);
+        pass Core{ wide: all, high: all };
+    }
+    // A border that lets something through
+    if ((c.kind == FbPrimKind.RRectSdf) && ((c.border_color >> 24u32) != 255u32)) {
+        b.x0 = b.x0 + (raw larger(c.border.left, 0i64));
+        b.x1 = b.x1 - (raw larger(c.border.right, 0i64));
+        b.y0 = b.y0 + (raw larger(c.border.top, 0i64));
+        b.y1 = b.y1 - (raw larger(c.border.bottom, 0i64));
+    }
+    // Between the corners, from one side to the other
+    pass Core{ wide: raw pixels_inside(b.x0, b.y0 + (raw larger(raw larger(c.radii.top_left, c.radii.top_right), 0i64)), b.x1,
+                                       b.y1 - (raw larger(raw larger(c.radii.bottom_left, c.radii.bottom_right), 0i64))),
+               high: raw pixels_inside(b.x0 + (raw larger(raw larger(c.radii.top_left, c.radii.bottom_left), 0i64)), b.y0,
+                                       b.x1 - (raw larger(raw larger(c.radii.top_right, c.radii.bottom_right), 0i64)), b.y1) };
+};
+
+// Finds the groups, and cuts the clip of every command to those of the groups around it. False when a Pop has no beginning, a beginning no Pop, or too many are inside of each other.
+pub func:match_groups = bool(TileGrid16->:g, FbCmdList->:l, int64:most_nested) never fails {
+    drop list_clear(@g.clips);
+    drop list_clear(@g.mates);
+    drop list_clear(@g.groups);
+    drop list_clear(@g.depths);
+    int64:n = l.cmds.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        FbPrimCmd:c = l.cmds[i];
+        int64:depth = g.groups.count;
+        RectPx:clip = c.clip;
+        if (depth > 0i64) { clip = raw common_pixels(clip, g.clips[g.groups[depth - 1i64]]); }
+        int64:mate = -1i64;
+        if (c.kind == FbPrimKind.Pop) {
+            if (depth == 0i64) { pass false; }
+            mate = g.groups[depth - 1i64];
+            discard(raw list_pop(@g.groups));
+            g.mates[mate] = i;
+            clip = g.clips[mate];
+            depth = depth - 1i64;
+        }
+        else if (raw opens_group(c.kind)) {
+            if (depth >= most_nested) { pass false; }
+            // What is cut is nowhere outside of the box
+            if (c.kind == FbPrimKind.PushClip) { clip = raw common_pixels(clip, raw cmd_bounds(c)); }
+            // A mask is for the layer that it is in
+            if (c.kind == FbPrimKind.PushMask) {
+                if (depth == 0i64) { pass false; }
+                if (l.cmds[g.groups[depth - 1i64]].kind != FbPrimKind.PushLayer) { pass false; }
+            }
+            drop list_push(@g.groups, i);
+        }
+        drop list_push(@g.clips, clip);
+        drop list_push(@g.mates, mate);
+        drop list_push(@g.depths, depth =>! int32);
+        i = i + 1i64;
+    }
+    pass (g.groups.count == 0i64);
+};
+
+// Makes the lists of the marked tiles from the row `from` to before the row `to`. The groups must have been matched. False when these are too long: fewer rows may do.
+pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, TileBits->:marked, int64:from, int64:to) never fails {
+    g.columns = marked.columns;
+    g.row_from = is (from < 0i64) : 0i64 : from;
+    g.row_to = is (to > marked.rows) : marked.rows : to;
+    if (g.row_to < g.row_from) { g.row_to = g.row_from; }
+    int64:tiles = (g.row_to - g.row_from) * g.columns;
+    drop list_clear(@g.nodes);
+    while (g.heads.count < tiles) decreases (tiles - g.heads.count) {
+        drop list_push(@g.heads, -1i32);
+        drop list_push(@g.closed, 0u8);
+    }
+    int64:i = 0i64;
+    while (i < tiles) decreases (tiles - i) {
+        g.heads[i] = -1i32;
+        g.closed[i] = 0u8;
+        i = i + 1i64;
+    }
+    if (g.clips.count != l.cmds.count) { pass false; }
+    RectPx:target = RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height };
+    i = l.cmds.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        FbPrimCmd:c = l.cmds[i];
+        RectPx:r = raw common_pixels(target, raw common_pixels(g.clips[i], raw cmd_bounds(c)));
+        if (raw pixels_are_empty(r)) { continue; }
+        bool:opens = raw opens_group(c.kind);
+        int32:mate = g.mates[i] =>! int32;
+        // An empty layer or clip is as if it weren't there. An empty mask hides everything, and a blurred backdrop is seen without anything on it
+        bool:may_go = ((c.kind == FbPrimKind.PushClip) || ((c.kind == FbPrimKind.PushLayer) && (c.sigma <= 0i64)));
+        Core:core = Core{ wide: NO_PIXELS, high: NO_PIXELS };
+        if ((g.depths[i] == 0i32) && (!opens) && (c.kind != FbPrimKind.Pop)) { core = raw opaque_core(l, c); }
+        bool:covers = ((!(raw pixels_are_empty(core.wide))) || (!(raw pixels_are_empty(core.high))));
+        core.wide = raw common_pixels(core.wide, g.clips[i]);
+        core.high = raw common_pixels(core.high, g.clips[i]);
+        int64:x0 = raw tile_from(r.x0, g.columns);
+        int64:x1 = raw tile_from(r.x1 + TILE - 1i64, g.columns);
+        int64:y = raw tile_from(r.y0, g.row_to);
+        if (y < g.row_from) { y = g.row_from; }
+        int64:y1 = raw tile_from(r.y1 + TILE - 1i64, g.row_to);
+        while (y < y1) decreases (y1 - y) {
+            int64:x = x0;
+            while (x < x1) decreases (x1 - x) {
+                int64:t = ((y - g.row_from) * g.columns) + x;
+                if (raw tile_is_marked(marked, x, y)) {
+                    if (g.closed[t] == 1u8) { g.culled = g.culled + 1i64; }
+                    else {
+                        int64:head = g.heads[t] => int64;
+                        bool:nothing = false;
+                        if (opens && may_go && (head >= 0i64)) { nothing = (g.nodes[head].cmd == mate); }
+                        if (nothing) { g.heads[t] = g.nodes[head].next; }
+                        else {
+                            if (g.nodes.count >= MOST_NODES) { pass false; }
+                            g.heads[t] = g.nodes.count =>! int32;
+                            drop list_push(@g.nodes, TileNode{ cmd: i =>! int32, next: head =>! int32 });
+                            if (covers) {
+                                RectPx:here = raw common_pixels(target, RectPx{ x0: x << TILE_SHIFT, y0: y << TILE_SHIFT, x1: (x + 1i64) << TILE_SHIFT, y1: (y + 1i64) << TILE_SHIFT });
+                                if ((raw contains(core.wide, here)) || (raw contains(core.high, here))) { g.closed[t] = 1u8; }
+                            }
+                        }
+                    }
+                }
+                x = x + 1i64;
+            }
+            y = y + 1i64;
+        }
+    }
+    pass true;
+};
+
+// The node of the backmost command of a tile, or -1.
+pub func:first_node = int64(TileGrid16->:g, int64:column, int64:row) never fails {
+    if ((row < g.row_from) || (row >= g.row_to) || (column < 0i64) || (column >= g.columns)) { pass -1i64; }
+    pass (g.heads[((row - g.row_from) * g.columns) + column] => int64);
+};

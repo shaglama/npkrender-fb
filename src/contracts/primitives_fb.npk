@@ -1,0 +1,167 @@
+mod:primitives_fb;
+
+// What a caller asks for: a list of commands from the back to the front, with the tables that they point into. Coordinates have 6 fractional bits (Q26.6), y goes down, and the origin is
+// the corner of the target. Colours are 0xAARRGGBB, multiplied by alpha unless it is said otherwise.
+use "./pixel_scanout.npk".*;
+
+pub fixed int64:COORD_MOST = 16777216i64;       // 262,144 pixels: what lies farther out is taken to be there
+
+pub func:clamp_coord = int64(int64:v) pure never fails { pass (is (v < -COORD_MOST) : -COORD_MOST : (is (v > COORD_MOST) : COORD_MOST : v)); };
+
+// Whole pixels, from x0 to before x1. Empty unless x0 < x1 and y0 < y1.
+#[derive(Copy)]
+pub struct:RectPx = { int64:x0; int64:y0; int64:x1; int64:y1; };
+pub fixed RectPx:NO_PIXELS = RectPx{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 };
+pub fixed RectPx:ALL_PIXELS = RectPx{ x0: -262144i64, y0: -262144i64, x1: 262144i64, y1: 262144i64 };
+
+#[derive(Copy)]
+pub struct:RectQ6 = { int64:x0; int64:y0; int64:x1; int64:y1; };
+
+#[derive(Copy)]
+pub struct:CornersQ6 = { int64:top_left; int64:top_right; int64:bottom_right; int64:bottom_left; };
+pub fixed CornersQ6:NO_CORNERS = CornersQ6{ top_left: 0i64, top_right: 0i64, bottom_right: 0i64, bottom_left: 0i64 };
+
+#[derive(Copy)]
+pub struct:SidesQ6 = { int64:top; int64:right; int64:bottom; int64:left; };
+pub fixed SidesQ6:NO_SIDES = SidesQ6{ top: 0i64, right: 0i64, bottom: 0i64, left: 0i64 };
+
+pub func:pixels_are_empty = bool(RectPx:r) pure never fails { pass ((r.x0 >= r.x1) || (r.y0 >= r.y1)); };
+
+pub func:common_pixels = RectPx(RectPx:a, RectPx:b) pure never fails {
+    RectPx:r = RectPx{ x0: is (a.x0 > b.x0) : a.x0 : b.x0, y0: is (a.y0 > b.y0) : a.y0 : b.y0, x1: is (a.x1 < b.x1) : a.x1 : b.x1, y1: is (a.y1 < b.y1) : a.y1 : b.y1 };
+    pass (is (raw pixels_are_empty(r)) : NO_PIXELS : r);
+};
+
+// The pixels that a box touches.
+pub func:pixels_of = RectPx(RectQ6:b) pure never fails {
+    pass RectPx{ x0: (raw clamp_coord(b.x0)) >> 6i64, y0: (raw clamp_coord(b.y0)) >> 6i64, x1: ((raw clamp_coord(b.x1)) + 63i64) >> 6i64, y1: ((raw clamp_coord(b.y1)) + 63i64) >> 6i64 };
+};
+
+#[derive(Copy)]
+pub enum:FbPrimKind = {
+    OpaqueRect;             // `box` in whole pixels, filled with `paint`
+    RRectSdf;               // a rectangle with corners, filled, with a border of `border_color` inside of it
+    BoxShadowLut;           // the shadow of one
+    SparseStripSpan;        // an outline that flatten_path_to_strips_q6 has made into strips [from, count]
+    AtlasBlit;              // a part of a page of colours, pixel by pixel
+    GlyphMaskBlit;          // a part of a page of coverage, in `color`, which is not multiplied by alpha
+    PushClip;               // what comes up to its Pop is cut by an outline: a rectangle with corners, or strips when `count` isn't 0
+    PushLayer;              // what comes up to its Pop is drawn alone first, and then put onto the rest with `opacity` and `blend`
+    PushMask;               // inside of a layer: what comes up to its Pop says how much is left of what the layer has already
+    Pop;
+    ScrollRect;             // first of all commands: the pixels of `clip` were drawn `dx`, `dy` pixels away in the frame before
+};
+
+#[derive(Copy)]
+pub enum:FbPaint = { Solid; Gradient; };        // `color`, or the entry `gradient` of the list
+
+// As in CSS Compositing 1, and Plus, which adds
+#[derive(Copy)]
+pub enum:FbBlend = { SrcOver; Multiply; Screen; Overlay; Darken; Lighten; ColorDodge; ColorBurn; HardLight; SoftLight; Difference; Exclusion; Hue; Saturation; Color; Luminosity; Plus; };
+
+#[derive(Copy)]
+pub enum:FbQuality = { Full; NoBlur; NoBlurNoShadow; };
+
+#[derive(Copy)]
+pub struct:FbPrimCmd = {
+    FbPrimKind:kind;
+    FbPaint:paint;
+    uint32:color;
+    uint32:border_color;
+    RectPx:clip;            // nothing is drawn outside of it
+    int64:round_clip;       // an entry of the list of rounded clips, or -1: the coverage of everything drawn is multiplied by its own
+    RectQ6:box;
+    CornersQ6:radii;
+    SidesQ6:border;
+    bool:inset;             // a shadow inside of the box, or a rectangle without its filling
+    int64:gradient;
+    int64:sigma;            // of a shadow, and of the blur of what is behind a layer. Q26.6
+    int64:spread;
+    int64:dx; int64:dy;     // where a shadow is moved to, Q26.6. Of ScrollRect, whole pixels
+    int64:from; int64:count;    // strips
+    int64:page;             // and where its part begins that goes to the upper left corner of `box`
+    bool:no_alpha;          // the part has no translucent pixel, so that nothing behind it has to be drawn
+    int64:src_x; int64:src_y;
+    int64:opacity;          // 0 to 255, of a picture or a layer
+    FbBlend:blend;
+    bool:luminance;         // of a mask: by the luminance of its colours, too
+};
+
+pub fixed FbPrimCmd:NO_CMD = FbPrimCmd{
+    kind: FbPrimKind.OpaqueRect, paint: FbPaint.Solid, color: 0u32, border_color: 0u32, clip: ALL_PIXELS, round_clip: -1i64, box: RectQ6{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 },
+    radii: NO_CORNERS, border: NO_SIDES, inset: false, gradient: 0i64, sigma: 0i64, spread: 0i64, dx: 0i64, dy: 0i64, from: 0i64, count: 0i64, page: 0i64, no_alpha: false, src_x: 0i64, src_y: 0i64,
+    opacity: 255i64, blend: FbBlend.SrcOver, luminance: false };
+
+#[derive(Copy)]
+pub enum:GradientKind = { Linear; Radial; Conic; };
+#[derive(Copy)]
+pub enum:GradientExtend = { Pad; Repeat; Reflect; };
+
+pub fixed int64:RAMP_ENTRIES = 1024i64;
+
+// Where a pixel is in a gradient. (xx X + yx Y + dx, xy X + yy Y + dy) is the point of the gradient's own space for the pixel point (X, Y), with 32 fractional bits; X and Y are pixels.
+// Linear: t is its x. Radial: circles go from (focal_x, 0) with the radius focal_r at t = 0 to the unit circle at t = 1. Conic: t is its angle, clockwise from the right, as a part of a turn.
+#[derive(Copy)]
+pub struct:FbGradient = {
+    GradientKind:kind;
+    GradientExtend:extend;
+    int64:ramp;             // the first of its RAMP_ENTRIES colours in the list of ramps
+    bool:no_alpha;          // all of these are opaque
+    int64:xx; int64:yx; int64:dx;
+    int64:xy; int64:yy; int64:dy;
+    int64:focal_x;          // 16 fractional bits, both. Up to 64
+    int64:focal_r;
+};
+
+#[derive(Copy)]
+pub struct:GradientStopQ16 = { int64:offset; uint32:color; };      // 0 to 65536, and 0xAARRGGBB that is not multiplied by alpha
+
+#[derive(Copy)]
+pub struct:RoundClip = { RectQ6:box; CornersQ6:radii; };
+
+// Four rows of an outline, from the row 4 `row` on: `width` columns of coverage from the pixel `x` on, four bytes for each, the upper one first, at `alpha` in the list of coverage. `solid`
+// says that everything from there to the next strip of the same row is covered, too. Strips come from the top to the bottom and from the left to the right. Each row has one more behind its
+// last, with a width of 0.
+#[derive(Copy)]
+pub struct:SparseStrip4x4 = { int32:x; int32:row; int32:width; int32:alpha; bool:solid; };
+
+// All of a frame. The lists can be used again for the next one.
+pub struct:FbCmdList = {
+    List<FbPrimCmd>:cmds;
+    List<FbGradient>:gradients;
+    List<uint32>:ramps;
+    List<RoundClip>:round_clips;
+    List<SparseStrip4x4>:strips;
+    List<uint8>:coverage;
+};
+
+pub func:cmd_list = FbCmdList() never fails {
+    pass FbCmdList{ cmds: raw list_init::<FbPrimCmd>(8i64), gradients: raw list_init::<FbGradient>(4i64), ramps: raw list_init::<uint32>(4i64), round_clips: raw list_init::<RoundClip>(4i64),
+                    strips: raw list_init::<SparseStrip4x4>(16i64), coverage: raw list_init::<uint8>(64i64) };
+};
+
+pub func:clear_cmds = NIL(FbCmdList->:l) never fails {
+    drop list_clear(@l.cmds);
+    drop list_clear(@l.gradients);
+    drop list_clear(@l.ramps);
+    drop list_clear(@l.round_clips);
+    drop list_clear(@l.strips);
+    drop list_clear(@l.coverage);
+    pass NIL;
+};
+
+pub struct:FbLimits = {
+    int64:max_surface_bytes;
+    int64:max_cmds;
+    int64:max_pages;
+    int64:max_page_side;
+    int64:max_nested;           // clips, layers and masks inside of each other
+    bool:retain_shadow;         // the last frame is kept in memory of its own, which every buffer of the target is filled from
+};
+pub fixed FbLimits:DEFAULT_FB_LIMITS = FbLimits{ max_surface_bytes: 268435456i64, max_cmds: 1048576i64, max_pages: 64i64, max_page_side: 8192i64, max_nested: 32i64, retain_shadow: true };
+
+// Whether no colour of a pixel is larger than its alpha.
+pub func:is_premultiplied = bool(uint32:c) pure never fails {
+    uint32:a = c >> 24u32;
+    pass (((c & 255u32) <= a) && (((c >> 8u32) & 255u32) <= a) && (((c >> 16u32) & 255u32) <= a));
+};

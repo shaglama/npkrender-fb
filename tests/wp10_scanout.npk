@@ -1,0 +1,91 @@
+mod:wp10_scanout;
+
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/kernels/scanout_convert.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+pub func:format_of = PixelFormat(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass PixelFormat.Bgra8Premul; }, (1i64) { pass PixelFormat.Xrgb8888; }, (2i64) { pass PixelFormat.Argb8888; }, (3i64) { pass PixelFormat.Abgr8888; },
+        (4i64) { pass PixelFormat.Xbgr8888; }, (5i64) { pass PixelFormat.Bgr888; }, (6i64) { pass PixelFormat.Rgb888; }, (7i64) { pass PixelFormat.Rgb565; }, (*) { pass PixelFormat.Bitfield; }
+    }
+};
+
+// The case: format, nine numbers of a layout, width, height, pitch and offset of the target and its bytes, stride, width and height of the pixels, where they go, and what the target is filled
+// with before; then the pixels. The answer is whether it went well, and the target.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64[24]:v = [];
+        int64:i = 0i64;
+        while (i < 24i64) decreases (24i64 - i) { v[i] = raw get64(b, c.from + (8i64 * i)); i = i + 1i64; }
+        PixelFormat:f = raw format_of(v[0i64]);
+        BitfieldLayout:l = raw layout_of(f);
+        if (f == PixelFormat.Bitfield) {
+            l = BitfieldLayout{ bytes: v[1i64], red_at: v[2i64], red_bits: v[3i64], green_at: v[4i64], green_bits: v[5i64], blue_at: v[6i64], blue_bits: v[7i64], alpha_at: v[8i64],
+                                alpha_bits: v[9i64] };
+        }
+        ScanoutDesc:d = ScanoutDesc{ format: f, layout: l, width: v[10i64], height: v[11i64], pitch: v[12i64], offset: v[13i64] };
+        List<uint32>:p = raw list_init::<uint32>(64i64);
+        i = c.from + 192i64;
+        while (i + 4i64 <= c.to) decreases (c.to - i) {
+            drop list_push(@p, (b[i] => uint32) | ((b[i + 1i64] => uint32) << 8u32) | ((b[i + 2i64] => uint32) << 16u32) | ((b[i + 3i64] => uint32) << 24u32));
+            i = i + 4i64;
+        }
+        buffer:target = buffer_new(v[14i64]);
+        i = 0i64;
+        while (i < target.len) decreases (target.len - i) { target[i] = (v[20i64] & 255i64) =>! uint8; i = i + 1i64; }
+        bool:good = raw flush_tile_to_scanout(p[0i64...p.count], v[15i64], v[16i64], v[17i64], d, v[18i64], v[19i64], target[0i64...target.len]);
+        drop put_text(@o, target[0i64...target.len]);
+        drop answer(is (good) : 1i64 : 0i64, is (raw scanout_is_good(d, v[14i64])) : 1i64 : 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_scanout = int32() never fails {
+    uint32[8]:p = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+    buffer:t = buffer_new(64i64);
+    BitfieldLayout:l = BitfieldLayout{ bytes: raw veil_any(1i64), red_at: raw veil_any(2i64), red_bits: raw veil_any(3i64), green_at: raw veil_any(4i64), green_bits: raw veil_any(5i64),
+                                       blue_at: raw veil_any(6i64), blue_bits: raw veil_any(7i64), alpha_at: raw veil_any(8i64), alpha_bits: raw veil_any(9i64) };
+    PixelFormat:f = raw format_of(raw veil_int(8i64, 0i64, 9i64));
+    discard(raw flush_row_to_scanout(p[0i64...8i64], f, l, raw veil_any(1i64), raw veil_any(2i64), t[0i64...64i64]));
+    discard(raw scanout_is_good(ScanoutDesc{ format: f, layout: l, width: raw veil_any(1i64), height: raw veil_any(2i64), pitch: raw veil_any(3i64), offset: raw veil_any(4i64) }, raw veil_any(5i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit (raw proof_scanout());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

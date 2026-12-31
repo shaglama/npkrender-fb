@@ -1,0 +1,127 @@
+mod:wp06_sdf;
+
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/kernels/sdf_shadow_q6.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:box_at = RectQ6(fixed uint8[]:b, int64:at) never fails { pass RectQ6{ x0: raw get64(b, at), y0: raw get64(b, at + 8i64), x1: raw get64(b, at + 16i64), y1: raw get64(b, at + 24i64) }; };
+
+func:write_span = NIL(RowSpan:s, uint8[]:cov, int64:x0) never fails {
+    // What was written must be only where it isn't flat
+    int64:x = 0i64;
+    while (x < cov.len) decreases (cov.len - x) {
+        int64:at = x0 + x;
+        if ((at < s.from) || (at >= s.to)) { cov[x] = 0u8; }
+        else if ((at >= s.flat_from) && (at < s.flat_to)) { cov[x] = s.level =>! uint8; }
+        x = x + 1i64;
+    }
+    pass NIL;
+};
+
+// Each case is a box, its radii, the widths of its border and four more numbers, for n[1] x n[2] pixels from (n[3], n[4]) on. n[0] 1: the rectangle, row by row. 2: pixel by pixel. 3: what is
+// inside of the border, row by row. 4: pixel by pixel. 5: the shadow with the sigma, shift and spread of the last four numbers. 6: the inner one.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<uint8>:row = raw list_init::<uint8>(4096i64);
+    while (row.count < 4096i64) decreases (4096i64 - row.count) { drop list_push(@row, 0u8); }
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:p = c.from;
+        if (c.n[0i64] == 0i64) {
+            while (p < c.to) decreases (c.to - p) { drop put64(@o, raw isqrt64_det(raw get64(b, p))); p = p + 8i64; }
+        } else {
+            RectQ6:box = raw box_at(b, p);
+            CornersQ6:r = CornersQ6{ top_left: raw get64(b, p + 32i64), top_right: raw get64(b, p + 40i64), bottom_right: raw get64(b, p + 48i64), bottom_left: raw get64(b, p + 56i64) };
+            SidesQ6:s = SidesQ6{ top: raw get64(b, p + 64i64), right: raw get64(b, p + 72i64), bottom: raw get64(b, p + 80i64), left: raw get64(b, p + 88i64) };
+            RoundBox:shape = raw round_box(box, r);
+            InnerBox:inner = raw inner_box(shape, s);
+            ShadowBox:shadow = raw shadow_box(box, r, raw get64(b, p + 96i64), raw get64(b, p + 104i64), raw get64(b, p + 112i64), raw get64(b, p + 120i64), c.n[0i64] == 6i64);
+            int64:w = c.n[1i64];
+            int64:x0 = c.n[3i64];
+            int64:y = 0i64;
+            while (y < c.n[2i64]) decreases (c.n[2i64] - y) {
+                int64:line = c.n[4i64] + y;
+                uint8[]:cov = row[0i64...w];
+                pick (c.n[0i64]) {
+                    (1i64) { RowSpan:q = raw rrect_row(shape, line, x0, x0 + w, cov); drop write_span(q, cov, x0); },
+                    (3i64) { RowSpan:q = raw border_row(inner, line, x0, x0 + w, cov); drop write_span(q, cov, x0); },
+                    (*) {
+                        ShadowRow:sr = raw shadow_row(shadow, line);
+                        int64:x = 0i64;
+                        while (x < w) decreases (w - x) {
+                            int64:v = 0i64;
+                            if (c.n[0i64] == 2i64) { v = raw eval_rrect_sdf_q6(shape, ((x0 + x) << 6i64) + 32i64, (line << 6i64) + 32i64); }
+                            else if (c.n[0i64] == 4i64) { v = raw eval_rrect_border_q6(inner, ((x0 + x) << 6i64) + 32i64, (line << 6i64) + 32i64); }
+                            else { v = raw eval_box_shadow_erf_q16(sr, shadow.by, x0 + x); }
+                            cov[x] = v =>! uint8;
+                            x = x + 1i64;
+                        }
+                    }
+                }
+                drop put_text(@o, cov);
+                y = y + 1i64;
+            }
+        }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:any_box = RectQ6() never fails { pass RectQ6{ x0: raw veil_any(1i64), y0: raw veil_any(2i64), x1: raw veil_any(900i64), y1: raw veil_any(700i64) }; };
+func:any_corners = CornersQ6() never fails {
+    pass CornersQ6{ top_left: raw veil_any(100i64), top_right: raw veil_any(9i64), bottom_right: raw veil_any(0i64), bottom_left: raw veil_any(64i64) };
+};
+
+pub func:proof_boxes = int32() never fails {
+    RoundBox:b = raw round_box(raw any_box(), raw any_corners());
+    uint8[16]:cov = [];
+    int64:x = raw clamp_coord(raw veil_any(3i64));
+    int64:y = raw clamp_coord(raw veil_any(4i64));
+    discard(raw rrect_row(b, y, x, x + 16i64, cov[0i64...16i64]));
+    InnerBox:i = raw inner_box(b, SidesQ6{ top: raw veil_any(1i64), right: raw veil_any(2i64), bottom: raw veil_any(3i64), left: raw veil_any(4i64) });
+    discard(raw border_row(i, y, x, x + 16i64, cov[0i64...16i64]));
+    pass 0i32;
+};
+
+pub func:proof_shadows = int32() never fails {
+    ShadowBox:s = raw shadow_box(raw any_box(), raw any_corners(), raw veil_any(100i64), raw veil_any(1i64), raw veil_any(2i64), raw veil_any(3i64), (raw veil_any(1i64)) == 7i64);
+    ShadowRow:r = raw shadow_row(s, raw clamp_coord(raw veil_any(4i64)));
+    discard(raw eval_box_shadow_erf_q16(r, s.by, raw clamp_coord(raw veil_any(4i64))));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit (raw proof_boxes()) + (raw proof_shadows());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

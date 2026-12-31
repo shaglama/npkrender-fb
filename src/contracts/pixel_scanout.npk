@@ -1,0 +1,82 @@
+mod:pixel_scanout;
+
+// Pixels as a screen, a window buffer or a file wants them: formats, rows and sizes, and the check that all of an image is inside of its memory.
+
+// The names say which byte comes first in memory, except for Rgb565, which is one little-endian word of 16 bits with red on top. Bgra8Premul is what everything here is drawn in: as a
+// little-endian word it is 0xAARRGGBB, and no colour is larger than alpha.
+#[derive(Copy)]
+pub enum:PixelFormat = { Bgra8Premul; Xrgb8888; Argb8888; Abgr8888; Xbgr8888; Bgr888; Rgb888; Rgb565; Bitfield; };
+
+// Where each colour is in a little-endian pixel: how many bits, and how many are below them. A length of 0 is a colour that isn't there.
+#[derive(Copy)]
+pub struct:BitfieldLayout = {
+    int64:bytes;            // of a pixel: 2, 3 or 4
+    int64:red_at; int64:red_bits;
+    int64:green_at; int64:green_bits;
+    int64:blue_at; int64:blue_bits;
+    int64:alpha_at; int64:alpha_bits;
+};
+
+pub fixed int64:MOST_SIDE = 32768i64;
+pub fixed int64:MOST_PITCH = 262144i64;
+
+#[derive(Copy)]
+pub struct:ScanoutDesc = {
+    PixelFormat:format;
+    BitfieldLayout:layout;      // of the format, whatever it is: see layout_of
+    int64:width;                // in pixels
+    int64:height;
+    int64:pitch;                // from one row to the next, in bytes
+    int64:offset;               // of the first pixel in the memory
+};
+
+pub func:layout_of = BitfieldLayout(PixelFormat:f) pure never fails {
+    pick (f) {
+        (PixelFormat.Bgra8Premul, PixelFormat.Argb8888) {
+            pass BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 };
+        },
+        (PixelFormat.Abgr8888) {
+            pass BitfieldLayout{ bytes: 4i64, red_at: 0i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 16i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 8i64 };
+        },
+        (PixelFormat.Xbgr8888) {
+            pass BitfieldLayout{ bytes: 4i64, red_at: 0i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 16i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 0i64 };
+        },
+        (PixelFormat.Bgr888) {
+            pass BitfieldLayout{ bytes: 3i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 0i64, alpha_bits: 0i64 };
+        },
+        (PixelFormat.Rgb888) {
+            pass BitfieldLayout{ bytes: 3i64, red_at: 0i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 16i64, blue_bits: 8i64, alpha_at: 0i64, alpha_bits: 0i64 };
+        },
+        (PixelFormat.Rgb565) {
+            pass BitfieldLayout{ bytes: 2i64, red_at: 11i64, red_bits: 5i64, green_at: 5i64, green_bits: 6i64, blue_at: 0i64, blue_bits: 5i64, alpha_at: 0i64, alpha_bits: 0i64 };
+        },
+        (*) {           // Xrgb8888. A Bitfield says its own
+            pass BitfieldLayout{ bytes: 4i64, red_at: 16i64, red_bits: 8i64, green_at: 8i64, green_bits: 8i64, blue_at: 0i64, blue_bits: 8i64, alpha_at: 24i64, alpha_bits: 0i64 };
+        }
+    }
+};
+
+func:field_is_good = bool(int64:at, int64:bits, int64:size) pure never fails { pass ((at >= 0i64) && (bits >= 0i64) && (bits <= 16i64) && (at <= size) && (bits <= size - at)); };
+
+// Whether every colour of a layout is inside of its pixel, and none has more than 16 bits. Colours may share bits: some old drivers say so for grey ones.
+pub func:layout_is_good = bool(BitfieldLayout:l) pure never fails {
+    if ((l.bytes < 2i64) || (l.bytes > 4i64)) { pass false; }
+    int64:size = 8i64 * l.bytes;
+    pass ((raw field_is_good(l.red_at, l.red_bits, size)) && (raw field_is_good(l.green_at, l.green_bits, size)) && (raw field_is_good(l.blue_at, l.blue_bits, size))
+          && (raw field_is_good(l.alpha_at, l.alpha_bits, size)));
+};
+
+// Whether an image of these measures lies inside of `map_bytes` bytes. Nothing in it can wrap: no product is larger than 2^33.
+pub func:validate_scanout_geometry = bool(int64:width_px, int64:height_px, int64:bpp_bytes, int64:pitch_bytes, int64:base_off, int64:map_bytes) pure never fails {
+    if ((width_px < 1i64) || (width_px > MOST_SIDE)) { pass false; }
+    if ((height_px < 1i64) || (height_px > MOST_SIDE)) { pass false; }
+    if ((bpp_bytes < 2i64) || (bpp_bytes > 4i64)) { pass false; }
+    int64:row = width_px * bpp_bytes;
+    if ((pitch_bytes < row) || (pitch_bytes > MOST_PITCH)) { pass false; }
+    if ((base_off < 0i64) || (map_bytes <= base_off)) { pass false; }
+    pass (((height_px - 1i64) * pitch_bytes) + row <= map_bytes - base_off);
+};
+
+pub func:scanout_is_good = bool(ScanoutDesc:d, int64:map_bytes) pure never fails {
+    pass ((raw layout_is_good(d.layout)) && (raw validate_scanout_geometry(d.width, d.height, d.layout.bytes, d.pitch, d.offset, map_bytes)));
+};

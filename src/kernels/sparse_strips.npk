@@ -1,0 +1,630 @@
+mod:sparse_strips;
+
+// Outlines as coverage. Every line adds to the pixels that it goes through how much of their height it crosses and what area is to the left of it there, in 1/256 of a pixel, so that the sum is
+// the exact area of the polygon. What is between two edges needs no pixels: four rows together become strips (SparseStrip4x4), in which only columns that are neither empty nor full have bytes.
+use "../contracts/primitives_fb.npk".*;
+use "./gradient_blend_simd.npk".{keep_covered_row};
+use "./sdf_shadow_q6.npk".{isqrt64_det};
+
+// A path is a row of numbers: one of these, and its points with 6 fractional bits. A shape is closed where the next one begins.
+pub fixed int64:PATH_MOVE = 0i64;
+pub fixed int64:PATH_LINE = 1i64;
+pub fixed int64:PATH_QUAD = 2i64;       // a handle and the end
+pub fixed int64:PATH_CLOSE = 3i64;
+pub fixed int64:PATH_CUBIC = 4i64;      // two handles and the end
+
+pub func:path_command_size = int64(int64:c) pure never fails {
+    pick (c) {
+        (PATH_MOVE, PATH_LINE) { pass 3i64; },
+        (PATH_QUAD) { pass 5i64; },
+        (PATH_CUBIC) { pass 7i64; },
+        (*) { pass 1i64; }
+    }
+};
+
+fixed int64:ONE = 256i64;
+fixed int64:MOST_CELLS = 2097152i64;
+fixed int64:MOST_PARTS = 4096i64;       // lines for a curve
+
+#[derive(Copy)]
+struct:Cell = { int64:key; int32:cover; int32:area; };      // the row in the upper half of the key, and the column in the lower one
+
+// Room to work in, which can be used again.
+pub struct:StripBuilder = {
+    List<Cell>:cells;
+    List<Cell>:spare;
+    List<int64>:rows;               // where the cells of each row begin
+    RectPx:clip;
+    bool:full;
+    int64:last;                     // the key of the cell that was written last, or -1
+};
+
+pub func:strip_builder = StripBuilder() never fails {
+    pass StripBuilder{ cells: raw list_init::<Cell>(128i64), spare: raw list_init::<Cell>(1i64), rows: raw list_init::<int64>(64i64), clip: NO_PIXELS, full: false, last: -1i64 };
+};
+
+func:low = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:high = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+func:size_of = int64(int64:v) pure never fails { pass (is (v < 0i64) : 0i64 - v : v); };
+
+func:add_cell = NIL(StripBuilder->:b, int64:row, int64:x, int64:cover, int64:area) never fails {
+    if ((cover == 0i64) && (area == 0i64)) { pass NIL; }
+    int64:key = ((row - b.clip.y0) << 32i64) + (x - b.clip.x0);
+    int64:n = b.cells.count;
+    if ((key == b.last) && (n > 0i64)) {
+        Cell:c = b.cells[n - 1i64];
+        b.cells[n - 1i64] = Cell{ key: key, cover: ((c.cover => int64) + cover) =>! int32, area: ((c.area => int64) + area) =>! int32 };
+        pass NIL;
+    }
+    if (n >= MOST_CELLS) {
+        b.full = true;
+        pass NIL;
+    }
+    drop list_push(@b.cells, Cell{ key: key, cover: cover =>! int32, area: area =>! int32 });
+    b.last = key;
+    pass NIL;
+};
+
+// n / d rounded down, for d above 0.
+func:floor_div = int64(int64:n, int64:d) pure never fails {
+    if (d <= 0i64) { pass 0i64; }
+    int64:q = n / d;
+    pass (is ((n < 0i64) && (q * d != n)) : q - 1i64 : q);
+};
+
+// The part of a line that is in one row: from (xa, ya) to (xb, yb), where the ys are from 0 to 256 in it.
+func:add_in_row = NIL(StripBuilder->:b, int64:row, int64:xa, int64:ya, int64:xb, int64:yb) never fails {
+    if (ya == yb) { pass NIL; }
+    int64:left = b.clip.x0 * ONE;
+    int64:right = b.clip.x1 * ONE;
+    // To the right of the clip nothing changes in it, and to the left everything is as if it were at its edge
+    if ((xa >= right) && (xb >= right)) { pass NIL; }
+    if ((xa <= left) && (xb <= left)) { drop add_cell(b, row, b.clip.x0, yb - ya, 0i64); pass NIL; }
+    int64:x0 = xa;
+    int64:y0 = ya;
+    int64:x1 = xb;
+    int64:y1 = yb;
+    int64:dx = xb - xa;
+    int64:dy = yb - ya;
+    int64:reach = raw size_of(dx);
+    if (dx != 0i64) {
+        // Where it comes in, and where it leaves
+        if (xa < left) {
+            y0 = ya + (raw floor_div(dy * (left - xa), reach));
+            x0 = left;
+            drop add_cell(b, row, b.clip.x0, y0 - ya, 0i64);
+        }
+        else if (xa > right) {
+            y0 = ya + (raw floor_div(dy * (xa - right), reach));
+            x0 = right;
+        }
+        if (xb < left) {
+            y1 = ya + (raw floor_div(dy * (xa - left), reach));
+            x1 = left;
+            drop add_cell(b, row, b.clip.x0, yb - y1, 0i64);
+        }
+        else if (xb > right) {
+            y1 = ya + (raw floor_div(dy * (right - xa), reach));
+            x1 = right;
+        }
+    }
+    int64:col = x0 >> 8i64;
+    int64:stop = x1 >> 8i64;
+    if (col == stop) {
+        if (col < b.clip.x1) { drop add_cell(b, row, col, y1 - y0, ((x0 & 255i64) + (x1 & 255i64)) * (y1 - y0)); }
+        pass NIL;
+    }
+    // From column to column. y at each border is worked out from the ends of the line, so that no error adds up
+    int64:x = x0;
+    int64:y = y0;
+    int64:left_over = (raw size_of(stop - col)) + 1i64;
+    while (left_over > 0i64) decreases left_over {
+        left_over = left_over - 1i64;
+        int64:nx = x1;
+        int64:ny = y1;
+        if (col != stop) {
+            nx = is (dx > 0i64) : (col + 1i64) << 8i64 : col << 8i64;
+            ny = ya + (raw floor_div(dy * (raw size_of(nx - xa)), reach));
+        }
+        if (col < b.clip.x1) {
+            int64:base = col << 8i64;
+            drop add_cell(b, row, col, ny - y, ((x - base) + (nx - base)) * (ny - y));
+        }
+        x = nx;
+        y = ny;
+        col = is (dx > 0i64) : col + 1i64 : col - 1i64;
+    }
+    pass NIL;
+};
+
+// A line between points with 8 fractional bits.
+func:add_line = NIL(StripBuilder->:b, int64:ax, int64:ay, int64:bx, int64:by) never fails {
+    if ((ay == by) || b.full) { pass NIL; }
+    int64:top = b.clip.y0 * ONE;
+    int64:bottom = b.clip.y1 * ONE;
+    if (((ay <= top) && (by <= top)) || ((ay >= bottom) && (by >= bottom))) { pass NIL; }
+    if ((ax >= b.clip.x1 * ONE) && (bx >= b.clip.x1 * ONE)) { pass NIL; }
+    int64:dx = bx - ax;
+    int64:height = raw size_of(by - ay);
+    bool:down = (by > ay);
+    // The x of a height is worked out from the ends, too
+    int64:y = is (down) : raw high(ay, top) : raw low(ay, bottom);
+    int64:stop = is (down) : raw low(by, bottom) : raw high(by, top);
+    int64:x = is (y == ay) : ax : ax + (raw floor_div(dx * (raw size_of(y - ay)), height));
+    int64:row = is (down) : y >> 8i64 : (y - 1i64) >> 8i64;
+    int64:rows = (raw size_of((stop >> 8i64) - (y >> 8i64))) + 2i64;
+    while ((y != stop) && (rows > 0i64)) decreases rows {
+        rows = rows - 1i64;
+        int64:edge = is (down) : raw low((row + 1i64) << 8i64, stop) : raw high(row << 8i64, stop);
+        int64:nx = is (edge == by) : bx : ax + (raw floor_div(dx * (raw size_of(edge - ay)), height));
+        drop add_in_row(b, row, x, y - (row << 8i64), nx, edge - (row << 8i64));
+        x = nx;
+        y = edge;
+        row = is (down) : row + 1i64 : row - 1i64;
+    }
+    pass NIL;
+};
+
+// How many lines a curve needs so that none is farther from it than 1/64 of a pixel: `bend` is the largest second difference of its points, with 6 fractional bits, and `times` the eighths of it
+// that a single line is off by.
+func:parts_for = int64(int64:bend, int64:times) pure never fails { pass (raw low(1i64 + (raw isqrt64_det((bend * times) >> 3i64)), MOST_PARTS)); };
+
+func:curve_is_seen = bool(StripBuilder->:b, int64:y0, int64:y1, int64:x0, int64:x1) never fails {
+    pass ((y1 > b.clip.y0 << 6i64) && (y0 < b.clip.y1 << 6i64) && (x0 < b.clip.x1 << 6i64) && (x1 > b.clip.x0 << 6i64));
+};
+
+func:add_quad = NIL(StripBuilder->:b, int64:ax, int64:ay, int64:hx, int64:hy, int64:bx, int64:by) never fails {
+    int64:n = 1i64;
+    // One that is above, below or on one side of the clip is as good as the line between its ends
+    if (raw curve_is_seen(b, raw low(ay, raw low(hy, by)), raw high(ay, raw high(hy, by)), raw low(ax, raw low(hx, bx)), raw high(ax, raw high(hx, bx)))) {
+        n = raw parts_for((raw size_of(ax - (2i64 * hx) + bx)) + (raw size_of(ay - (2i64 * hy) + by)), 2i64);
+    }
+    int64:x = ax << 2i64;
+    int64:y = ay << 2i64;
+    int64:i = 1i64;
+    while (i <= n) decreases (n - i) {
+        int64:nx = bx << 2i64;
+        int64:ny = by << 2i64;
+        if (i < n) {
+            int64:j = n - i;
+            int64:d = n * n;
+            nx = raw floor_div((4i64 * ((j * j * ax) + (2i64 * i * j * hx) + (i * i * bx))) + (d >> 1i64), d);
+            ny = raw floor_div((4i64 * ((j * j * ay) + (2i64 * i * j * hy) + (i * i * by))) + (d >> 1i64), d);
+        }
+        drop add_line(b, x, y, nx, ny);
+        x = nx;
+        y = ny;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:add_cubic = NIL(StripBuilder->:b, int64:ax, int64:ay, int64:hx, int64:hy, int64:kx, int64:ky, int64:bx, int64:by) never fails {
+    int64:n = 1i64;
+    if (raw curve_is_seen(b, raw low(raw low(ay, by), raw low(hy, ky)), raw high(raw high(ay, by), raw high(hy, ky)), raw low(raw low(ax, bx), raw low(hx, kx)),
+                          raw high(raw high(ax, bx), raw high(hx, kx)))) {
+        int64:first = (raw size_of(ax - (2i64 * hx) + kx)) + (raw size_of(ay - (2i64 * hy) + ky));
+        int64:second = (raw size_of(hx - (2i64 * kx) + bx)) + (raw size_of(hy - (2i64 * ky) + by));
+        n = raw parts_for(raw high(first, second), 6i64);
+    }
+    int64:x = ax << 2i64;
+    int64:y = ay << 2i64;
+    int64:i = 1i64;
+    while (i <= n) decreases (n - i) {
+        int64:nx = bx << 2i64;
+        int64:ny = by << 2i64;
+        if (i < n) {
+            int64:j = n - i;
+            int64:d = n * n * n;
+            nx = raw floor_div((4i64 * ((j * j * j * ax) + (3i64 * i * j * j * hx) + (3i64 * i * i * j * kx) + (i * i * i * bx))) + (d >> 1i64), d);
+            ny = raw floor_div((4i64 * ((j * j * j * ay) + (3i64 * i * j * j * hy) + (3i64 * i * i * j * ky) + (i * i * i * by))) + (d >> 1i64), d);
+        }
+        drop add_line(b, x, y, nx, ny);
+        x = nx;
+        y = ny;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:add_path = NIL(StripBuilder->:b, fixed int64[]:path) never fails {
+    int64:sx = 0i64;
+    int64:sy = 0i64;
+    int64:x = 0i64;
+    int64:y = 0i64;
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) {
+        int64:k = path[i];
+        int64:n = raw path_command_size(k);
+        if (i + n > path.len) { break; }
+        if ((k == PATH_MOVE) || (k == PATH_CLOSE)) {
+            drop add_line(b, x << 2i64, y << 2i64, sx << 2i64, sy << 2i64);
+            if (k == PATH_MOVE) {
+                sx = raw clamp_coord(path[i + 1i64]);
+                sy = raw clamp_coord(path[i + 2i64]);
+            }
+            x = sx;
+            y = sy;
+        } else {
+            int64:bx = raw clamp_coord(path[i + n - 2i64]);
+            int64:by = raw clamp_coord(path[i + n - 1i64]);
+            pick (k) {
+                (PATH_LINE) { drop add_line(b, x << 2i64, y << 2i64, bx << 2i64, by << 2i64); },
+                (PATH_QUAD) { drop add_quad(b, x, y, raw clamp_coord(path[i + 1i64]), raw clamp_coord(path[i + 2i64]), bx, by); },
+                (PATH_CUBIC) {
+                    drop add_cubic(b, x, y, raw clamp_coord(path[i + 1i64]), raw clamp_coord(path[i + 2i64]), raw clamp_coord(path[i + 3i64]), raw clamp_coord(path[i + 4i64]), bx, by);
+                },
+                (*) { bx = x; by = y; }         // no command at all
+            }
+            x = bx;
+            y = by;
+        }
+        i = i + n;
+    }
+    drop add_line(b, x << 2i64, y << 2i64, sx << 2i64, sy << 2i64);
+    pass NIL;
+};
+
+// Sorts the cells by rows and columns: first into rows by counting, then each row by merging longer and longer runs.
+func:sort_cells = NIL(StripBuilder->:b, int64:rows) never fails {
+    int64:n = b.cells.count;
+    while (b.rows.count < rows + 1i64) decreases (rows + 1i64 - b.rows.count) { drop list_push(@b.rows, 0i64); }
+    int64:i = 0i64;
+    while (i <= rows) decreases (rows - i) { b.rows[i] = 0i64; i = i + 1i64; }
+    while (b.spare.count < n) decreases (n - b.spare.count) { drop list_push(@b.spare, Cell{ key: 0i64, cover: 0i32, area: 0i32 }); }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:r = b.cells[i].key >> 32i64;
+        b.rows[r + 1i64] = b.rows[r + 1i64] + 1i64;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < rows) decreases (rows - i) { b.rows[i + 1i64] = b.rows[i + 1i64] + b.rows[i]; i = i + 1i64; }
+    // Each cell to the next free place of its row. Afterwards rows[r] is where the row r ends
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:r = b.cells[i].key >> 32i64;
+        b.spare[b.rows[r]] = b.cells[i];
+        b.rows[r] = b.rows[r] + 1i64;
+        i = i + 1i64;
+    }
+    int64:from = 0i64;
+    int64:r = 0i64;
+    while (r < rows) decreases (rows - r) {
+        int64:to = b.rows[r];
+        drop sort_row(b, from, to);
+        from = to;
+        r = r + 1i64;
+    }
+    pass NIL;
+};
+
+// Sorts spare[from...to] into cells[from...to].
+func:sort_row = NIL(StripBuilder->:b, int64:from, int64:to) never fails {
+    int64:n = to - from;
+    if (n <= 24i64) {
+        int64:i = from;
+        while (i < to) decreases (to - i) {
+            Cell:c = b.spare[i];
+            int64:at = i;
+            while (at > from) decreases (at - from) {
+                if (b.cells[at - 1i64].key <= c.key) { break; }
+                b.cells[at] = b.cells[at - 1i64];
+                at = at - 1i64;
+            }
+            b.cells[at] = c;
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    int64:run = 1i64;
+    bool:back = false;              // whether the runs are in `cells`
+    while (run < n) decreases (n - run) {
+        int64:at = from;
+        while (at < to) decreases (to - at) {
+            int64:middle = raw low(at + run, to);
+            int64:stop = raw low(at + (2i64 * run), to);
+            int64:p = at;
+            int64:q = middle;
+            int64:k = at;
+            while (k < stop) decreases (stop - k) {
+                bool:first = (p < middle);
+                if (first && (q < stop)) { first = is (back) : b.cells[p].key <= b.cells[q].key : b.spare[p].key <= b.spare[q].key; }
+                int64:take = is (first) : p : q;
+                if (back) { b.spare[k] = b.cells[take]; } else { b.cells[k] = b.spare[take]; }
+                if (first) { p = p + 1i64; } else { q = q + 1i64; }
+                k = k + 1i64;
+            }
+            at = stop;
+        }
+        back = (!back);
+        run = run * 2i64;
+    }
+    if (!back) {
+        int64:k = from;
+        while (k < to) decreases (to - k) { b.cells[k] = b.spare[k]; k = k + 1i64; }
+    }
+    pass NIL;
+};
+
+// Coverage from 0 to 255 for an area in 1/131072 of a pixel, with its sign.
+func:coverage_of = int64(int64:area, bool:even_odd) pure never fails {
+    int64:v = raw size_of(area);
+    if (even_odd) {
+        v = v & 262143i64;
+        if (v > 131072i64) { v = 262144i64 - v; }
+    }
+    else if (v > 131072i64) { v = 131072i64; }
+    pass ((v * 255i64) + 65536i64) >> 17i64;
+};
+
+#[derive(Copy)]
+pub struct:StripRange = { bool:ok; int64:from; int64:count; RectPx:bounds; };       // not ok when the outline has too many pixels on its edges
+
+// Makes the strips of an outline inside of a clip, behind those that the list has.
+pub func:flatten_path_to_strips_q6 = StripRange(StripBuilder->:b, fixed int64[]:path, bool:even_odd, RectPx:clip, FbCmdList->:out) never fails {
+    int64:first = out.strips.count;
+    StripRange:r = StripRange{ ok: true, from: first, count: 0i64, bounds: NO_PIXELS };
+    RectPx:c = raw common_pixels(clip, ALL_PIXELS);
+    if (raw pixels_are_empty(c)) { pass r; }
+    // Four rows together
+    c.y0 = c.y0 & -4i64;
+    b.clip = c;
+    b.full = false;
+    b.last = -1i64;
+    drop list_clear(@b.cells);
+    drop add_path(b, path);
+    if (b.full) {
+        r.ok = false;
+        pass r;
+    }
+    if (b.cells.count == 0i64) { pass r; }
+    int64:rows = c.y1 - c.y0;
+    drop sort_cells(b, rows);
+    r.bounds = RectPx{ x0: c.x1, y0: c.y1, x1: c.x0, y1: c.y0 };
+    int64:row = 0i64;
+    while (row < rows) decreases (rows - row) {
+        int64:start = is (row == 0i64) : 0i64 : b.rows[row - 1i64];
+        int64:stop = b.rows[(raw low(row + 4i64, rows)) - 1i64];
+        if (stop > start) { drop make_strips(b, out, row, rows, even_odd, @r.bounds); }
+        row = row + 4i64;
+    }
+    r.count = out.strips.count - first;
+    if (r.count == 0i64) { r.bounds = NO_PIXELS; }
+    pass r;
+};
+
+// The strips of four rows.
+func:make_strips = NIL(StripBuilder->:b, FbCmdList->:out, int64:row, int64:rows, bool:even_odd, RectPx->:bounds) never fails {
+    int64[4]:at = [];               // the next cell of each row, and where these end
+    int64[4]:stop = [];
+    int64[4]:cover = [];            // of everything to the left
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        if (row + k < rows) {
+            at[k] = is (row + k == 0i64) : 0i64 : b.rows[row + k - 1i64];
+            stop[k] = b.rows[row + k];
+        }
+        k = k + 1i64;
+    }
+    int64:width = b.clip.x1 - b.clip.x0;
+    int32:band = ((b.clip.y0 + row) >> 2i64) =>! int32;
+    int64:x = 0i64;                 // everything before it is done
+    int64:open = -1i64;             // the strip that goes on
+    bool:found = false;
+    while (x < width) decreases (width - x) {
+        // The next column with a cell
+        int64:next = width;
+        k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            if (at[k] < stop[k]) { next = raw low(next, b.cells[at[k]].key & 4294967295i64); }
+            k = k + 1i64;
+        }
+        if (next > x) {
+            // Up to there every row stays as it is
+            int64[4]:same = [];
+            int64:full = 0i64;
+            int64:none = 0i64;
+            k = 0i64;
+            while (k < 4i64) decreases (4i64 - k) {
+                same[k] = raw coverage_of(cover[k] * 512i64, even_odd);
+                if (same[k] == 255i64) { full = full + 1i64; }
+                if (same[k] == 0i64) { none = none + 1i64; }
+                k = k + 1i64;
+            }
+            if ((full == 4i64) || (none == 4i64)) {
+                if (open >= 0i64) { drop end_strip(out, open, full == 4i64); }
+                else if (full == 4i64) {
+                    // It begins full: a strip without columns
+                    drop begin_strip(out, x, band, @b.clip);
+                    drop end_strip(out, out.strips.count - 1i64, true);
+                }
+                open = -1i64;
+                if (full == 4i64) { drop grow(bounds, b.clip.x0 + x, b.clip.x0 + next, b.clip.y0 + row); }
+            } else {
+                if (open < 0i64) {
+                    drop begin_strip(out, x, band, @b.clip);
+                    open = out.strips.count - 1i64;
+                }
+                drop grow(bounds, b.clip.x0 + x, b.clip.x0 + next, b.clip.y0 + row);
+                int64:n = x;
+                while (n < next) decreases (next - n) {
+                    k = 0i64;
+                    while (k < 4i64) decreases (4i64 - k) { drop list_push(@out.coverage, same[k] =>! uint8); k = k + 1i64; }
+                    n = n + 1i64;
+                }
+            }
+            found = true;
+            x = next;
+        }
+        if (x >= width) { break; }
+        // One column with cells
+        int64[4]:here = [];
+        k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            int64:sum = cover[k];
+            int64:area = 0i64;
+            while (at[k] < stop[k]) decreases (stop[k] - at[k]) {
+                Cell:c = b.cells[at[k]];
+                if ((c.key & 4294967295i64) != x) { break; }
+                sum = sum + (c.cover => int64);
+                area = area + (c.area => int64);
+                at[k] = at[k] + 1i64;
+            }
+            cover[k] = sum;
+            here[k] = raw coverage_of((sum * 512i64) - area, even_odd);
+            k = k + 1i64;
+        }
+        if (open < 0i64) {
+            drop begin_strip(out, x, band, @b.clip);
+            open = out.strips.count - 1i64;
+        }
+        k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) { drop list_push(@out.coverage, here[k] =>! uint8); k = k + 1i64; }
+        drop grow(bounds, b.clip.x0 + x, b.clip.x0 + x + 1i64, b.clip.y0 + row);
+        found = true;
+        x = x + 1i64;
+    }
+    if (open >= 0i64) { drop end_strip(out, open, false); }
+    // The end of the row
+    if (found) {
+        drop begin_strip(out, width, band, @b.clip);
+        drop end_strip(out, out.strips.count - 1i64, false);
+    }
+    pass NIL;
+};
+
+func:grow = NIL(RectPx->:r, int64:x0, int64:x1, int64:y) never fails {
+    r.x0 = raw low(r.x0, x0);
+    r.x1 = raw high(r.x1, x1);
+    r.y0 = raw low(r.y0, y);
+    r.y1 = raw high(r.y1, y + 4i64);
+    pass NIL;
+};
+
+func:begin_strip = NIL(FbCmdList->:out, int64:x, int32:band, RectPx->:clip) never fails {
+    drop list_push(@out.strips, SparseStrip4x4{ x: (clip.x0 + x) =>! int32, row: band, width: 0i32, alpha: out.coverage.count =>! int32, solid: false });
+    pass NIL;
+};
+
+func:end_strip = NIL(FbCmdList->:out, int64:i, bool:solid) never fails {
+    SparseStrip4x4:s = out.strips[i];
+    s.width = ((out.coverage.count - (s.alpha => int64)) >> 2i64) =>! int32;
+    s.solid = solid;
+    out.strips[i] = s;
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub enum:TileCover = { Nothing; Some; Everything; };
+
+// The coverage of the pixels of a tile, whose corner is (x0, y0), row by row, 16 in each. What is written is all of them, unless it says Nothing.
+pub func:strips_in_tile = TileCover(FbCmdList->:l, int64:from, int64:count, int64:x0, int64:y0, uint8[]:cov) never fails {
+    if (cov.len != 256i64) { pass TileCover.Nothing; }
+    int64:first = raw high(from, 0i64);
+    int64:last = raw low(first + (raw high(count, 0i64)), l.strips.count);
+    bool:some = false;
+    bool:every = true;
+    int64:band = 0i64;
+    while (band < 4i64) decreases (4i64 - band) {
+        int64:row = (y0 >> 2i64) + band;
+        // The last strip that begins at x0 or before it, or the first of the row
+        int64:a = first;
+        int64:z = last;
+        while (a < z) decreases (z - a) {
+            int64:m = (a + z) >> 1i64;
+            SparseStrip4x4:s = l.strips[m];
+            int64:r = s.row => int64;
+            if ((r < row) || ((r == row) && ((s.x => int64) <= x0))) { a = m + 1i64; } else { z = m; }
+        }
+        if (a > first) { if ((l.strips[a - 1i64].row => int64) == row) { a = a - 1i64; } }
+        int64:x = 0i64;             // what is done of the tile
+        while ((x < 16i64) && (a < last)) decreases (last - a) {
+            SparseStrip4x4:s = l.strips[a];
+            if ((s.row => int64) != row) { break; }
+            int64:begin = (s.x => int64) - x0;
+            int64:width = s.width => int64;
+            while ((x < begin) && (x < 16i64)) decreases (16i64 - x) { drop put_column(cov, x, band, 0u8, 0u8, 0u8, 0u8); every = false; x = x + 1i64; }
+            while ((x < 16i64) && (x < begin + width)) decreases (16i64 - x) {
+                int64:at = (s.alpha => int64) + (4i64 * (x - begin));
+                if (at + 4i64 > l.coverage.count) { break; }
+                uint8:p = l.coverage[at];
+                uint8:q = l.coverage[at + 1i64];
+                uint8:r = l.coverage[at + 2i64];
+                uint8:t = l.coverage[at + 3i64];
+                drop put_column(cov, x, band, p, q, r, t);
+                if ((p | q | r | t) != 0u8) { some = true; }
+                if ((p & q & r & t) != 255u8) { every = false; }
+                x = x + 1i64;
+            }
+            if (s.solid) {
+                int64:until = 16i64;
+                if (a + 1i64 < last) { until = raw low(16i64, (l.strips[a + 1i64].x => int64) - x0); }
+                while (x < until) decreases (until - x) { drop put_column(cov, x, band, 255u8, 255u8, 255u8, 255u8); some = true; x = x + 1i64; }
+            }
+            a = a + 1i64;
+        }
+        while (x < 16i64) decreases (16i64 - x) { drop put_column(cov, x, band, 0u8, 0u8, 0u8, 0u8); every = false; x = x + 1i64; }
+        band = band + 1i64;
+    }
+    if (!some) { pass TileCover.Nothing; }
+    pass (is (every) : TileCover.Everything : TileCover.Some);
+};
+
+func:put_column = NIL(uint8[]:cov, int64:x, int64:band, uint8:p, uint8:q, uint8:r, uint8:t) never fails {
+    int64:at = (64i64 * band) + x;
+    if ((at < 0i64) || (at + 48i64 >= cov.len)) { pass NIL; }
+    cov[at] = p;
+    cov[at + 16i64] = q;
+    cov[at + 32i64] = r;
+    cov[at + 48i64] = t;
+    pass NIL;
+};
+
+// Writes the coverage of a rectangle of pixels into rows of bytes, for pages of coverage of any renderer. False when `out` is too short.
+pub func:strips_to_mask = bool(FbCmdList->:l, int64:from, int64:count, RectPx:r, uint8[]:out, int64:stride) never fails {
+    if (raw pixels_are_empty(r)) { pass true; }
+    int64:w = r.x1 - r.x0;
+    int64:h = r.y1 - r.y0;
+    if ((stride < w) || (stride > 1073741824i64) || (h > 1048576i64)) { pass false; }
+    if (((h - 1i64) * stride) + w > out.len) { pass false; }
+    uint8[256]:cov = [];
+    int64:y = r.y0 & -16i64;
+    while (y < r.y1) decreases (r.y1 - y) {
+        int64:x = r.x0;
+        while (x < r.x1) decreases (r.x1 - x) {
+            TileCover:c = raw strips_in_tile(l, from, count, x, y, cov[0i64...256i64]);
+            int64:line = raw high(y, r.y0);
+            while ((line < y + 16i64) && (line < r.y1)) decreases (y + 16i64 - line) {
+                int64:i = 0i64;
+                while ((i < 16i64) && (x + i < r.x1)) decreases (16i64 - i) {
+                    out[((line - r.y0) * stride) + (x + i - r.x0)] = is (c == TileCover.Nothing) : 0u8 : cov[((line - y) * 16i64) + i];
+                    i = i + 1i64;
+                }
+                line = line + 1i64;
+            }
+            x = x + 16i64;
+        }
+        y = y + 16i64;
+    }
+    pass true;
+};
+
+// --- Tiles on tiles
+
+// Pixels of groups that are drawn alone first, a tile for each that is open, and the coverage of clips.
+pub struct:TileAlphaStack = { List<uint32>:pixels; List<uint8>:cover; int64:depth; };
+pub fixed int64:TILE_PIXELS = 256i64;
+
+pub func:tile_stack = TileAlphaStack(int64:most) never fails {
+    TileAlphaStack:t = TileAlphaStack{ pixels: raw list_init::<uint32>(1i64), cover: raw list_init::<uint8>(1i64), depth: 0i64 };
+    int64:n = TILE_PIXELS * (raw low(raw high(most, 0i64), 64i64));
+    while (t.pixels.count < n) decreases (n - t.pixels.count) {
+        drop list_push(@t.pixels, 0u32);
+        drop list_push(@t.cover, 0u8);
+    }
+    pass t;
+};
+
+// `drawn` was drawn over `before`, and only the part under the coverage stays.
+pub func:apply_clip_mask_tile = NIL(uint32[]:drawn, fixed uint32[]:before, fixed uint8[]:cov) never fails { drop keep_covered_row(drawn, before, cov); pass NIL; };

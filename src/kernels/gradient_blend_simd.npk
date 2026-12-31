@@ -1,0 +1,588 @@
+mod:gradient_blend_simd;
+
+// Rows of pixels: a colour or other pixels onto them, with coverage or without, text in linear light, the blend modes of CSS, and gradients. A pixel is 0xAARRGGBB, multiplied by alpha.
+// Everything is rounded to the nearest, as (x + 128 + ((x + 128) >> 8)) >> 8 does it for a product of two bytes that is divided by 255. Rows that belong together have the same length:
+// when they don't, nothing is drawn.
+use "../contracts/ext_ports.npk".*;
+use "../contracts/primitives_fb.npk".*;
+use "./sdf_shadow_q6.npk".{isqrt64_det};
+
+fixed uint32:RB = 16711935u32;              // 0x00FF00FF
+fixed uint32:AG = 4278255360u32;            // 0xFF00FF00
+fixed uint32:HALVES = 8388736u32;           // 0x00800080
+
+// x / 255, rounded, for x up to 255 * 255.
+pub func:div255_round = uint32(uint32:x) pure never fails {
+    uint32:t = (x & 65535u32) +% 128u32;
+    pass ((t +% (t >> 8u32)) >> 8u32);
+};
+
+// Every byte of c times m / 255.
+pub func:scaled = uint32(uint32:c, uint32:m) pure never fails {
+    uint32:k = m & 255u32;
+    uint32:rb = ((c & RB) *% k) +% HALVES;
+    uint32:ag = (((c >> 8u32) & RB) *% k) +% HALVES;
+    rb = ((rb +% ((rb >> 8u32) & RB)) >> 8u32) & RB;
+    ag = (ag +% ((ag >> 8u32) & RB)) & AG;
+    pass (rb | ag);
+};
+
+// s over d. No byte can be more than 255, because none of s is more than its alpha.
+pub func:src_over = uint32(uint32:d, uint32:s) pure never fails { pass s +% (raw scaled(d, 255u32 -% (s >> 24u32))); };
+
+func:scaled_x4 = simd<uint32, 4>(simd<uint32, 4>:c, simd<uint32, 4>:k) pure never fails {
+    simd<uint32, 4>:rb = ((c & simd(RB)) *% k) +% simd(HALVES);
+    simd<uint32, 4>:ag = (((c >> simd(8u32)) & simd(RB)) *% k) +% simd(HALVES);
+    rb = ((rb +% ((rb >> simd(8u32)) & simd(RB))) >> simd(8u32)) & simd(RB);
+    ag = (ag +% ((ag >> simd(8u32)) & simd(RB))) & simd(AG);
+    pass (rb | ag);
+};
+
+pub func:fill_row = NIL(uint32[]:d, uint32:c) never fails {
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) { d[i] = c; i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:copy_row = NIL(uint32[]:d, fixed uint32[]:s) never fails {
+    if (s.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) { d[i] = s[i]; i = i + 1i64; }
+    pass NIL;
+};
+
+// One colour over a row.
+pub func:blend_solid_row = NIL(uint32[]:d, uint32:c) never fails {
+    uint32:a = c >> 24u32;
+    if (a == 255u32) { drop fill_row(d, c); pass NIL; }
+    if (c == 0u32) { pass NIL; }
+    simd<uint32, 4>:v = simd(c);
+    simd<uint32, 4>:k = simd(255u32 -% a);
+    int64:i = 0i64;
+    while (i + 4i64 <= d.len) decreases (d.len - i) {
+        uint32[]:q = d[i...(i + 4i64)];
+        simd<uint32, 4>:p = simd(q[0i64], q[1i64], q[2i64], q[3i64]);
+        p = v +% (raw scaled_x4(p, k));
+        q[0i64] = p[0i64]; q[1i64] = p[1i64]; q[2i64] = p[2i64]; q[3i64] = p[3i64];
+        i = i + 4i64;
+    }
+    while (i < d.len) decreases (d.len - i) { d[i] = raw src_over(d[i], c); i = i + 1i64; }
+    pass NIL;
+};
+
+// One colour over a row, as far as it is covered.
+pub func:blend_cover_row = NIL(uint32[]:d, uint32:c, fixed uint8[]:cov) never fails {
+    if (cov.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) {
+        uint8:k = cov[i];
+        if (k != 0u8) { d[i] = raw src_over(d[i], raw scaled(c, k => uint32)); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Pixels over a row.
+pub func:blend_row = NIL(uint32[]:d, fixed uint32[]:s) never fails {
+    if (s.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i + 4i64 <= d.len) decreases (d.len - i) {
+        uint32[]:q = d[i...(i + 4i64)];
+        fixed uint32[]:r = s[i...(i + 4i64)];
+        simd<uint32, 4>:v = simd(r[0i64], r[1i64], r[2i64], r[3i64]);
+        simd<uint32, 4>:p = simd(q[0i64], q[1i64], q[2i64], q[3i64]);
+        p = v +% (raw scaled_x4(p, simd(255u32) -% (v >> simd(24u32))));
+        q[0i64] = p[0i64]; q[1i64] = p[1i64]; q[2i64] = p[2i64]; q[3i64] = p[3i64];
+        i = i + 4i64;
+    }
+    while (i < d.len) decreases (d.len - i) { d[i] = raw src_over(d[i], s[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// The same with everything of s times m / 255.
+pub func:blend_scaled_row = NIL(uint32[]:d, fixed uint32[]:s, uint32:m) never fails {
+    if (s.len != d.len) { pass NIL; }
+    if (m >= 255u32) { drop blend_row(d, s); pass NIL; }
+    simd<uint32, 4>:k = simd(m);
+    int64:i = 0i64;
+    while (i + 4i64 <= d.len) decreases (d.len - i) {
+        uint32[]:q = d[i...(i + 4i64)];
+        fixed uint32[]:r = s[i...(i + 4i64)];
+        simd<uint32, 4>:v = raw scaled_x4(simd(r[0i64], r[1i64], r[2i64], r[3i64]), k);
+        simd<uint32, 4>:p = simd(q[0i64], q[1i64], q[2i64], q[3i64]);
+        p = v +% (raw scaled_x4(p, simd(255u32) -% (v >> simd(24u32))));
+        q[0i64] = p[0i64]; q[1i64] = p[1i64]; q[2i64] = p[2i64]; q[3i64] = p[3i64];
+        i = i + 4i64;
+    }
+    while (i < d.len) decreases (d.len - i) { d[i] = raw src_over(d[i], raw scaled(s[i], m)); i = i + 1i64; }
+    pass NIL;
+};
+
+// Pixels over a row, as far as each is covered.
+pub func:blend_covered_row = NIL(uint32[]:d, fixed uint32[]:s, fixed uint8[]:cov) never fails {
+    if ((s.len != d.len) || (cov.len != d.len)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) {
+        uint8:k = cov[i];
+        if (k != 0u8) { d[i] = raw src_over(d[i], raw scaled(s[i], k => uint32)); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// d where it isn't covered and s where it is: what is left of `d`, which was drawn over `s`, when it is cut.
+pub func:keep_covered_row = NIL(uint32[]:d, fixed uint32[]:s, fixed uint8[]:cov) never fails {
+    if ((s.len != d.len) || (cov.len != d.len)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) {
+        uint32:k = cov[i] => uint32;
+        if (k != 255u32) { d[i] = raw mixed(s[i], d[i], k); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// a (255 - k) / 255 + b k / 255, rounded once.
+pub func:mixed = uint32(uint32:a, uint32:b, uint32:k) pure never fails {
+    uint32:m = k & 255u32;
+    uint32:rb = (((a & RB) *% (255u32 -% m)) +% ((b & RB) *% m)) +% HALVES;
+    uint32:ag = ((((a >> 8u32) & RB) *% (255u32 -% m)) +% (((b >> 8u32) & RB) *% m)) +% HALVES;
+    rb = ((rb +% ((rb >> 8u32) & RB)) >> 8u32) & RB;
+    ag = (ag +% ((ag >> 8u32) & RB)) & AG;
+    pass (rb | ag);
+};
+
+// --- Text, in linear light
+
+// One colour of text. What it gives on one background is kept, because most of the pixels of a line of text lie on the same one.
+pub struct:TextInk = {
+    uint32:color;                       // not multiplied by alpha
+    uint32:alpha;
+    uint32:red; uint32:green; uint32:blue;      // its light
+    uint32:behind;                      // the background that is known
+    uint32:last;
+    uint32[256]:known;                  // what each coverage gives on it, 0 for what hasn't been asked for
+};
+
+pub func:text_ink = TextInk(uint32:color) never fails {
+    pass TextInk{ color: color, alpha: color >> 24u32, red: SRGB8_TO_LINEAR_Q16[((color >> 16u32) & 255u32) => int64], green: SRGB8_TO_LINEAR_Q16[((color >> 8u32) & 255u32) => int64],
+                  blue: SRGB8_TO_LINEAR_Q16[(color & 255u32) => int64], behind: 0u32, last: 0u32, known: [] };
+};
+
+// The light between two, for k / 65025 of the second.
+func:light_between = uint32(uint32:a, uint32:b, uint32:k) pure never fails {
+    uint64:n = ((a => uint64) * ((65025u32 -% k) => uint64)) + ((b => uint64) * (k => uint64));
+    pass ((n + 32512u64) / 65025u64) =>! uint32;
+};
+
+func:one_colour = uint32(uint32:d, uint32:light, uint32:k) never fails { pass (raw linear_q16_to_srgb8(raw light_between(SRGB8_TO_LINEAR_Q16[(d & 255u32) => int64], light, k))) => uint32; };
+
+// Text on an opaque pixel, for three coverages. On one that isn't, no light can be mixed, since its colours are multiplied by alpha: there it is a colour like any other.
+pub func:text_pixel = uint32(TextInk->:t, uint32:d, uint32:cr, uint32:cg, uint32:cb) never fails {
+    if ((d >> 24u32) == 255u32) {
+        uint32:r = raw one_colour(d >> 16u32, t.red, cr *% t.alpha);
+        uint32:g = raw one_colour(d >> 8u32, t.green, cg *% t.alpha);
+        uint32:b = raw one_colour(d, t.blue, cb *% t.alpha);
+        pass (4278190080u32 | (r << 16u32) | (g << 8u32) | b);
+    }
+    // One alpha for all three: the green one is in the middle of the pixel
+    uint32:k = raw div255_round(cg *% t.alpha);
+    pass (raw src_over(d, raw scaled(t.color | 4278190080u32, k)));
+};
+
+// Text with one coverage for each pixel. With `linear` it is mixed as light, and otherwise like other colours.
+pub func:blit_glyph_r8_row = NIL(uint32[]:d, fixed uint8[]:cov, TextInk->:t, bool:linear) never fails {
+    if (cov.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    if (!linear) {
+        while (i < d.len) decreases (d.len - i) {
+            uint32:k = raw div255_round((cov[i] => uint32) *% t.alpha);
+            if (k != 0u32) { d[i] = raw src_over(d[i], raw scaled(t.color | 4278190080u32, k)); }
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    while (i < d.len) decreases (d.len - i) {
+        uint8:c = cov[i];
+        if (c != 0u8) {
+            uint32:k = c => uint32;
+            uint32:p = d[i];
+            if ((k == 255u32) && (t.alpha == 255u32)) { d[i] = t.color; }
+            else if (p == t.behind) {
+                int64:at = c => int64;
+                uint32:v = t.known[at];
+                if (v == 0u32) {
+                    v = raw text_pixel(t, p, k, k, k);
+                    t.known[at] = v;
+                }
+                d[i] = v;
+            } else {
+                // The second time it is seen, this is the one to remember
+                if (p == t.last) {
+                    t.behind = p;
+                    t.known = [];
+                }
+                t.last = p;
+                d[i] = raw text_pixel(t, p, k, k, k);
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Text with a coverage for each of the three stripes of a pixel of a flat screen: `cov` has pixels whose red, green and blue say how much of these is covered.
+pub func:blit_glyph_lcd_row = NIL(uint32[]:d, fixed uint32[]:cov, TextInk->:t) never fails {
+    if (cov.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) {
+        uint32:c = cov[i] & 16777215u32;
+        if (c != 0u32) {
+            if ((c == 16777215u32) && (t.alpha == 255u32)) { d[i] = t.color; }
+            else { d[i] = raw text_pixel(t, d[i], c >> 16u32, (c >> 8u32) & 255u32, c & 255u32); }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Masks
+
+// How much light a pixel has, by Rec. 709 and times its alpha: what is left of a layer behind it.
+pub func:luminance_of = uint32(uint32:c) pure never fails {
+    pass ((((c >> 16u32) & 255u32) *% 13933u32) +% (((c >> 8u32) & 255u32) *% 46871u32) +% ((c & 255u32) *% 4732u32) +% 32768u32) >> 16u32;
+};
+
+// Every pixel of d times the alpha of the one in m, or its luminance.
+pub func:mask_row = NIL(uint32[]:d, fixed uint32[]:m, bool:luminance) never fails {
+    if (m.len != d.len) { pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) { d[i] = raw scaled(d[i], is (luminance) : raw luminance_of(m[i]) : m[i] >> 24u32); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- Blend modes
+
+func:low = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:high = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+func:byte_of = int64(int64:v) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > 255i64) : 255i64 : v)); };
+
+// x / 255^2, rounded, for whole numbers of any sign.
+func:by_65025 = int64(int64:x) pure never fails { pass (is (x < 0i64) : 0i64 - ((32512i64 - x) / 65025i64) : (x + 32512i64) / 65025i64); };
+
+// One colour of a mode that looks at each colour alone. s and d are multiplied by their alphas sa and da. The result is that of CSS: s (1 - da) + d (1 - sa) + sa da B(d / da, s / sa), 255 times
+// too large.
+func:separable = int64(FbBlend:mode, int64:s, int64:sa, int64:d, int64:da) pure never fails {
+    int64:rest = (s * (255i64 - da)) + (d * (255i64 - sa));
+    pick (mode) {
+        (FbBlend.Multiply) { pass rest + (s * d); },
+        (FbBlend.Screen) { pass (255i64 * (s + d)) - (s * d); },
+        (FbBlend.Overlay) { pass rest + (raw hard(d, da, s, sa)); },
+        (FbBlend.HardLight) { pass rest + (raw hard(s, sa, d, da)); },
+        (FbBlend.Darken) { pass rest + (raw low(s * da, d * sa)); },
+        (FbBlend.Lighten) { pass rest + (raw high(s * da, d * sa)); },
+        (FbBlend.Difference) { pass (255i64 * (s + d)) - (2i64 * (raw low(s * da, d * sa))); },
+        (FbBlend.Exclusion) { pass (255i64 * (s + d)) - (2i64 * s * d); },
+        (FbBlend.ColorDodge) {
+            if (d <= 0i64) { pass rest; }
+            int64:gap = sa - s;
+            if (gap <= 0i64) { pass rest + (sa * da); }
+            pass rest + (raw low(sa * da, (d * sa * sa) / gap));
+        },
+        (FbBlend.ColorBurn) {
+            if (d >= da) { pass rest + (sa * da); }
+            if (s <= 0i64) { pass rest; }
+            pass rest + (raw high(0i64, (sa * da) - (((da - d) * sa * sa) / s)));
+        },
+        (FbBlend.SoftLight) { pass rest + (raw soft(s, sa, d, da)); },
+        (*) { pass 255i64 * (s + (raw low((d * (255i64 - sa)) / 255i64, 255i64))); }
+    }
+};
+
+func:hard = int64(int64:s, int64:sa, int64:d, int64:da) pure never fails {
+    pass (is (2i64 * s <= sa) : 2i64 * s * d : (sa * da) - (2i64 * (da - d) * (sa - s)));
+};
+
+// sa da times the soft light of CSS, with colours that are not multiplied in 16 fractional bits.
+func:soft = int64(int64:s, int64:sa, int64:d, int64:da) pure never fails {
+    if ((sa <= 0i64) || (da <= 0i64)) { pass 0i64; }
+    int64:cb = raw low((d * 65536i64) / da, 65536i64);
+    int64:two = raw low((s * 131072i64) / sa, 131072i64) - 65536i64;        // 2 cs - 1
+    int64:v = cb;
+    if (two <= 0i64) { v = cb + ((((two * cb) >> 16i64) * (65536i64 - cb)) >> 16i64); }
+    else {
+        int64:q = is (cb <= 16384i64) : ((((((16i64 * cb) - 786432i64) * cb) >> 16i64) + 262144i64) * cb) >> 16i64 : raw isqrt64_det(cb << 16i64);
+        v = cb + ((two * (q - cb)) >> 16i64);
+    }
+    pass ((sa * da * v) + 32768i64) >> 16i64;
+};
+
+#[derive(Copy)]
+struct:Rgb = { int64:r; int64:g; int64:b; };
+
+func:lum = int64(Rgb:c) pure never fails { pass ((c.r * 19661i64) + (c.g * 38666i64) + (c.b * 7209i64)) >> 16i64; };        // 0.3, 0.59, 0.11
+
+// c with another luminance, back between 0 and `most`, which is white.
+func:with_lum = Rgb(Rgb:c, int64:l, int64:most) pure never fails {
+    int64:d = l - (raw lum(c));
+    Rgb:v = Rgb{ r: c.r + d, g: c.g + d, b: c.b + d };
+    int64:m = raw lum(v);
+    int64:n = raw low(v.r, raw low(v.g, v.b));
+    int64:x = raw high(v.r, raw high(v.g, v.b));
+    int64:down = m - n;
+    int64:up = x - m;
+    if ((n < 0i64) && (down > 0i64)) { v = Rgb{ r: m + (((v.r - m) * m) / down), g: m + (((v.g - m) * m) / down), b: m + (((v.b - m) * m) / down) }; }
+    if ((x > most) && (up > 0i64)) { v = Rgb{ r: m + (((v.r - m) * (most - m)) / up), g: m + (((v.g - m) * (most - m)) / up), b: m + (((v.b - m) * (most - m)) / up) }; }
+    pass v;
+};
+
+func:saturation = int64(Rgb:c) pure never fails { pass (raw high(c.r, raw high(c.g, c.b))) - (raw low(c.r, raw low(c.g, c.b))); };
+
+// c with the saturation s: its smallest colour becomes 0, the largest s, and the other one lies between them as before.
+func:with_saturation = Rgb(Rgb:c, int64:s) pure never fails {
+    int64:n = raw low(c.r, raw low(c.g, c.b));
+    int64:w = (raw high(c.r, raw high(c.g, c.b))) - n;
+    if (w <= 0i64) { pass Rgb{ r: 0i64, g: 0i64, b: 0i64 }; }
+    pass Rgb{ r: ((c.r - n) * s) / w, g: ((c.g - n) * s) / w, b: ((c.b - n) * s) / w };
+};
+
+func:rgb_of = Rgb(uint32:c) pure never fails { pass Rgb{ r: ((c >> 16u32) & 255u32) => int64, g: ((c >> 8u32) & 255u32) => int64, b: (c & 255u32) => int64 }; };
+func:times = Rgb(Rgb:c, int64:k) pure never fails { pass Rgb{ r: c.r * k, g: c.g * k, b: c.b * k }; };
+
+// s on d with a mode.
+pub func:blend_mode_pixel = uint32(uint32:d, uint32:s, FbBlend:mode) pure never fails {
+    if (mode == FbBlend.SrcOver) { pass (raw src_over(d, s)); }
+    int64:sa = (s >> 24u32) => int64;
+    int64:da = (d >> 24u32) => int64;
+    Rgb:cs = raw rgb_of(s);
+    Rgb:cd = raw rgb_of(d);
+    if (mode == FbBlend.Plus) {
+        pass (((raw byte_of(sa + da)) << 24i64) | ((raw byte_of(cs.r + cd.r)) << 16i64) | ((raw byte_of(cs.g + cd.g)) << 8i64) | (raw byte_of(cs.b + cd.b))) =>! uint32;
+    }
+    int64:a = sa + (((da * (255i64 - sa)) + 127i64) / 255i64);
+    Rgb:v = Rgb{ r: 0i64, g: 0i64, b: 0i64 };
+    if ((mode == FbBlend.Hue) || (mode == FbBlend.Saturation) || (mode == FbBlend.Color) || (mode == FbBlend.Luminosity)) {
+        // Both colours times both alphas, and 256 times that
+        int64:most = (sa * da) << 8i64;
+        Rgb:top = raw times(cs, da << 8i64);
+        Rgb:below = raw times(cd, sa << 8i64);
+        if (mode == FbBlend.Hue) { v = raw with_lum(raw with_saturation(top, raw saturation(below)), raw lum(below), most); }
+        else if (mode == FbBlend.Saturation) { v = raw with_lum(raw with_saturation(below, raw saturation(top)), raw lum(below), most); }
+        else if (mode == FbBlend.Color) { v = raw with_lum(top, raw lum(below), most); }
+        else { v = raw with_lum(below, raw lum(top), most); }
+        v = Rgb{ r: (v.r >> 8i64) + (cs.r * (255i64 - da)) + (cd.r * (255i64 - sa)), g: (v.g >> 8i64) + (cs.g * (255i64 - da)) + (cd.g * (255i64 - sa)),
+                 b: (v.b >> 8i64) + (cs.b * (255i64 - da)) + (cd.b * (255i64 - sa)) };
+    } else {
+        v = Rgb{ r: raw separable(mode, cs.r, sa, cd.r, da), g: raw separable(mode, cs.g, sa, cd.g, da), b: raw separable(mode, cs.b, sa, cd.b, da) };
+    }
+    int64:r = raw low(raw byte_of((v.r + 127i64) / 255i64), a);
+    int64:g = raw low(raw byte_of((v.g + 127i64) / 255i64), a);
+    int64:b = raw low(raw byte_of((v.b + 127i64) / 255i64), a);
+    pass ((a << 24i64) | (r << 16i64) | (g << 8i64) | b) =>! uint32;
+};
+
+pub func:blend_mode_row = NIL(uint32[]:d, fixed uint32[]:s, uint32:m, FbBlend:mode) never fails {
+    if (s.len != d.len) { pass NIL; }
+    if (mode == FbBlend.SrcOver) { drop blend_scaled_row(d, s, m); pass NIL; }
+    int64:i = 0i64;
+    while (i < d.len) decreases (d.len - i) {
+        if (s[i] != 0u32) { d[i] = raw blend_mode_pixel(d[i], is (m >= 255u32) : s[i] : raw scaled(s[i], m), mode); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Gradients
+
+// The colours of a gradient at (i + 0.5) / 1024 for i from 0 to 1023. Stops must not go back; before the first and behind the last it has their colours, and where two are at the same place the
+// later one begins. Colours are mixed after they were multiplied by alpha, as CSS does it, or before it with `straight`, as SVG does.
+pub func:build_gradient_ramp_1024 = bool(fixed GradientStopQ16[]:stops, bool:straight, uint32[]:out) never fails {
+    if ((out.len != RAMP_ENTRIES) || (stops.len < 1i64)) { pass false; }
+    int64:k = 1i64;
+    while (k < stops.len) decreases (stops.len - k) {
+        if (stops[k].offset < stops[k - 1i64].offset) { pass false; }
+        k = k + 1i64;
+    }
+    k = 0i64;                       // how many stops are not behind the entry
+    int64:i = 0i64;
+    while (i < RAMP_ENTRIES) decreases (RAMP_ENTRIES - i) {
+        int64:t = (i << 6i64) + 32i64;
+        while (k < stops.len) decreases (stops.len - k) {
+            if (stops[k].offset > t) { break; }
+            k = k + 1i64;
+        }
+        if (k == 0i64) { out[i] = raw multiplied(stops[0i64].color); }
+        else if (k == stops.len) { out[i] = raw multiplied(stops[k - 1i64].color); }
+        else {
+            int64:from = raw held_offset(stops[k - 1i64].offset);
+            int64:whole = (raw held_offset(stops[k].offset)) - from;
+            if (whole <= 0i64) { out[i] = raw multiplied(stops[k].color); }
+            else { out[i] = raw between_stops(stops[k - 1i64].color, stops[k].color, (((t - from) << 16i64) + (whole >> 1i64)) / whole, straight); }
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:held_offset = int64(int64:v) pure never fails { pass (is (v < -16777216i64) : -16777216i64 : (is (v > 16777216i64) : 16777216i64 : v)); };
+
+pub func:multiplied = uint32(uint32:c) pure never fails { pass (raw scaled(c | 4278190080u32, c >> 24u32)); };
+
+// p and q are not multiplied. f is from 0 to 65536.
+func:between_stops = uint32(uint32:p, uint32:q, int64:f, bool:straight) pure never fails {
+    int64:pa = (p >> 24u32) => int64;
+    int64:qa = (q >> 24u32) => int64;
+    Rgb:a = raw rgb_of(p);
+    Rgb:b = raw rgb_of(q);
+    int64:g = 65536i64 - f;
+    int64:alpha = (pa * g) + (qa * f);                  // 16 fractional bits
+    if (straight) {
+        // Each colour with 16 fractional bits, times the alpha with 8 of them
+        int64:s = alpha >> 8i64;
+        pass (raw packed(alpha, (((a.r * g) + (b.r * f)) * s) / 65280i64, (((a.g * g) + (b.g * f)) * s) / 65280i64, (((a.b * g) + (b.b * f)) * s) / 65280i64));
+    }
+    pass (raw packed(alpha, ((a.r * pa * g) + (b.r * qa * f)) / 255i64, ((a.g * pa * g) + (b.g * qa * f)) / 255i64, ((a.b * pa * g) + (b.b * qa * f)) / 255i64));
+};
+
+func:packed = uint32(int64:a, int64:r, int64:g, int64:b) pure never fails {
+    int64:x = raw byte_of((a + 32768i64) >> 16i64);
+    pass ((x << 24i64) | ((raw low(raw byte_of((r + 32768i64) >> 16i64), x)) << 16i64) | ((raw low(raw byte_of((g + 32768i64) >> 16i64), x)) << 8i64)
+          | (raw low(raw byte_of((b + 32768i64) >> 16i64), x))) =>! uint32;
+};
+
+fixed int64:MOST_SLOPE = 1099511627776i64;      // 256 gradients in a pixel
+fixed int64:MOST_START = 288230376151711744i64;
+
+func:is_small = bool(int64:v, int64:most) pure never fails { pass ((v <= most) && (v >= 0i64 - most)); };
+
+// Whether a gradient can be drawn: nothing overflows for any pixel of a target.
+pub func:gradient_is_good = bool(FbGradient:g, int64:ramp_count) pure never fails {
+    pass ((raw is_small(g.xx, MOST_SLOPE)) && (raw is_small(g.yx, MOST_SLOPE)) && (raw is_small(g.xy, MOST_SLOPE)) && (raw is_small(g.yy, MOST_SLOPE)) && (raw is_small(g.dx, MOST_START))
+          && (raw is_small(g.dy, MOST_START)) && (raw is_small(g.focal_x, 4194304i64)) && (g.focal_r >= 0i64) && (g.focal_r <= 4194304i64) && (g.ramp >= 0i64)
+          && (g.ramp <= ramp_count - RAMP_ENTRIES));
+};
+
+// The entry of the ramp for t with 32 fractional bits.
+pub func:entry_of = int64(int64:t, GradientExtend:extend) pure never fails {
+    int64:v = t;
+    pick (extend) {
+        (GradientExtend.Repeat) { v = t & 4294967295i64; },
+        (GradientExtend.Reflect) {
+            v = t & 8589934591i64;
+            if (v >= 4294967296i64) { v = 8589934591i64 - v; }
+        },
+        (*) { v = is (t < 0i64) : 0i64 : (is (t > 4294967295i64) : 4294967295i64 : t); }
+    }
+    pass v >> 22i64;
+};
+
+// The angle of (x, y) as a part of a turn, from 0 to 1 with 32 fractional bits, clockwise from the right when y goes down. Off by less than 2 parts of a million.
+pub func:atan2_turns = int64(int64:y, int64:x) pure never fails {
+    int64:ax = is (x < 0i64) : 0i64 - x : x;
+    int64:ay = is (y < 0i64) : 0i64 - y : y;
+    int64:n = raw low(ax, ay);
+    int64:m = raw high(ax, ay);
+    if (m <= 0i64) { pass 0i64; }
+    // Both with no more than 32 bits
+    while (m >= 4294967296i64) decreases m {
+        m = m >> 8i64;
+        n = n >> 8i64;
+    }
+    if (m <= 0i64) { pass 0i64; }
+    int64:z = (n << 30i64) / m;
+    int64:z2 = (z * z) >> 30i64;
+    int64:v = 3562233i64;
+    v = ((v * z2) >> 30i64) - 14552453i64;
+    v = ((v * z2) >> 30i64) + 30787645i64;
+    v = ((v * z2) >> 30i64) - 56446219i64;
+    v = ((v * z2) >> 30i64) + 170868476i64;
+    v = (v * z) >> 28i64;
+    if (ay > ax) { v = 1073741824i64 - v; }             // over an eighth
+    if (x < 0i64) { v = 2147483648i64 - v; }
+    if (y < 0i64) { v = 4294967296i64 - v; }
+    pass v & 4294967295i64;
+};
+
+fixed int64:NO_CIRCLE = -4611686018427387904i64;
+
+// t of the larger circle through (x, y), or NO_CIRCLE. Everything has 20 fractional bits, but for t with its 16.
+func:two_circles = int64(int64:x, int64:y, int64:fx, int64:fr) pure never fails {
+    int64:most = 1073741824i64;         // 1024 radii
+    int64:px = raw high(raw low(x, most), 0i64 - most) - fx;
+    int64:py = raw high(raw low(y, most), 0i64 - most);
+    int64:dr = 1048576i64 - fr;
+    // a t^2 - 2 b t + c = 0
+    int64:a = (fx * fx) - (dr * dr);
+    int64:b = (fr * dr) - (px * fx);
+    int64:c = (px * px) + (py * py) - (fr * fr);
+    if (a == 0i64) {
+        if (b == 0i64) { pass NO_CIRCLE; }
+        int64:t = raw ratio(c, 2i64 * b);
+        pass (is (fr + ((t * dr) >> 16i64) >= 0i64) : t : NO_CIRCLE);
+    }
+    int128:disc = ((b => int128) * (b => int128)) - ((a => int128) * (c => int128));
+    if (disc < 0i128) { pass NO_CIRCLE; }
+    int64:up = 0i64;
+    int128:top = disc;
+    while ((top >= 4611686018427387904i128) && (up < 34i64)) decreases (34i64 - up) {
+        top = top >> 2i128;
+        up = up + 1i64;
+    }
+    int64:root = (raw isqrt64_det(top =>! int64)) << up;
+    // The larger t first
+    int64:t = raw ratio(is (a > 0i64) : b + root : b - root, a);
+    if (fr + ((t * dr) >> 16i64) >= 0i64) { pass t; }
+    t = raw ratio(is (a > 0i64) : b - root : b + root, a);
+    pass (is (fr + ((t * dr) >> 16i64) >= 0i64) : t : NO_CIRCLE);
+};
+
+func:ratio = int64(int64:n, int64:d) pure never fails {
+    int128:m = is (d < 0i64) : 0i128 - (d => int128) : d => int128;
+    if (m <= 0i128) { pass 0i64; }
+    int128:v = ((n => int128) << 16i128) / m;
+    int64:r = is (v > 4294967296i128) : 4294967296i64 : (is (v < -4294967296i128) : -4294967296i64 : v =>! int64);
+    pass (is (d < 0i64) : 0i64 - r : r);
+};
+
+// The colours of the pixels x0 on of the row y. The gradient must be good, and `ramp` its RAMP_ENTRIES colours.
+pub func:eval_gradient_span_q16 = NIL(FbGradient:g, fixed uint32[]:ramp, int64:x0, int64:y, uint32[]:out) never fails {
+    if (ramp.len != RAMP_ENTRIES) { pass NIL; }
+    // Middles of pixels
+    int64:ux = g.dx + ((g.xx * ((2i64 * x0) + 1i64)) >> 1i64) + ((g.yx * ((2i64 * y) + 1i64)) >> 1i64);
+    int64:uy = g.dy + ((g.xy * ((2i64 * x0) + 1i64)) >> 1i64) + ((g.yy * ((2i64 * y) + 1i64)) >> 1i64);
+    int64:i = 0i64;
+    if (g.kind == GradientKind.Linear) {
+        while (i < out.len) decreases (out.len - i) {
+            out[i] = ramp[raw entry_of(ux, g.extend)];
+            ux = ux + g.xx;
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    if (g.kind == GradientKind.Conic) {
+        while (i < out.len) decreases (out.len - i) {
+            out[i] = ramp[raw entry_of(raw atan2_turns(uy, ux), g.extend)];
+            ux = ux + g.xx;
+            uy = uy + g.xy;
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    bool:plain = ((g.focal_x == 0i64) && (g.focal_r == 0i64));
+    int64:far = 2147483647i64;          // 2048 radii, with 20 fractional bits
+    while (i < out.len) decreases (out.len - i) {
+        if (plain) {
+            int64:x = raw high(raw low(ux >> 12i64, far), 0i64 - far);
+            int64:v = raw high(raw low(uy >> 12i64, far), 0i64 - far);
+            // Twice the 20 bits, and two more for the root
+            out[i] = ramp[raw entry_of((raw isqrt64_det((x * x) + (v * v))) << 12i64, g.extend)];
+        } else {
+            int64:t = raw two_circles(ux >> 12i64, uy >> 12i64, g.focal_x << 4i64, g.focal_r << 4i64);
+            out[i] = is (t == NO_CIRCLE) : 0u32 : ramp[raw entry_of(t << 16i64, g.extend)];
+        }
+        ux = ux + g.xx;
+        uy = uy + g.xy;
+        i = i + 1i64;
+    }
+    pass NIL;
+};

@@ -1,0 +1,174 @@
+mod:wp08_blend;
+
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/kernels/gradient_blend_simd.npk".*;
+use "./batch.npk".*;
+use "./scene.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:words_at = List<uint32>(fixed uint8[]:b, int64:from, int64:count) never fails {
+    List<uint32>:w = raw list_init::<uint32>(count + 1i64);
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) { drop list_push(@w, raw word32(b, from + (4i64 * i))); i = i + 1i64; }
+    pass w;
+};
+
+func:put_words = NIL(Out->:o, fixed uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop put32(o, w[i] => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+// n[1] pixels of a row, as many others, and as many coverages. n[2] is a colour or a factor, n[3] a mode or a yes or no.
+func:row = NIL(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    int64:n = c.n[1i64];
+    List<uint32>:dl = raw words_at(b, c.from, n);
+    List<uint32>:sl = raw words_at(b, c.from + (4i64 * n), n);
+    uint32[]:d = dl[0i64...n];
+    fixed uint32[]:s = sl[0i64...n];
+    fixed uint8[]:cov = b[(c.from + (8i64 * n))...(c.from + (9i64 * n))];
+    uint32:v = c.n[2i64] =>! uint32;
+    bool:yes = (c.n[3i64] != 0i64);
+    pick (c.n[0i64]) {
+        (1i64) { drop blend_solid_row(d, v); },
+        (2i64) { drop blend_cover_row(d, v, cov); },
+        (3i64) { drop blend_row(d, s); },
+        (4i64) { drop blend_scaled_row(d, s, v); },
+        (5i64) { drop blend_covered_row(d, s, cov); },
+        (6i64) { drop keep_covered_row(d, s, cov); },
+        (7i64) { TextInk:t = raw text_ink(v); drop blit_glyph_r8_row(d, cov, @t, yes); },
+        (8i64) { TextInk:t = raw text_ink(v); drop blit_glyph_lcd_row(d, s, @t); },
+        (9i64) { drop mask_row(d, s, yes); },
+        (10i64) { drop blend_mode_row(d, s, v, raw blend_of(c.n[3i64])); },
+        (11i64) { drop fill_row(d, v); },
+        (*) { drop copy_row(d, s); }
+    }
+    drop put_words(o, d);
+    pass NIL;
+};
+
+func:ramp = bool(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    List<GradientStopQ16>:stops = raw list_init::<GradientStopQ16>(4i64);
+    int64:p = c.from;
+    while (p < c.to) decreases (c.to - p) { drop list_push(@stops, GradientStopQ16{ offset: raw get64(b, p), color: (raw get64(b, p + 8i64)) =>! uint32 }); p = p + 16i64; }
+    uint32[1024]:out = [];
+    bool:good = raw build_gradient_ramp_1024(stops[0i64...stops.count], c.n[1i64] == 1i64, out[0i64...1024i64]);
+    drop put_words(o, out[0i64...1024i64]);
+    pass good;
+};
+
+// n[1] x n[2] pixels from (n[3], n[4]) on, in a ramp whose colours are its places.
+func:gradient = bool(fixed uint8[]:b, Case:c, Out->:o) never fails {
+    FbGradient:g = raw gradient_at(b, c.from);
+    uint32[1024]:places = [];
+    int64:i = 0i64;
+    while (i < 1024i64) decreases (1024i64 - i) { places[i] = (i + 1i64) =>! uint32; i = i + 1i64; }
+    if (!(raw gradient_is_good(g, 1024i64))) { pass false; }
+    uint32[256]:out = [];
+    int64:y = 0i64;
+    while (y < c.n[2i64]) decreases (c.n[2i64] - y) {
+        uint32[]:line = out[0i64...c.n[1i64]];
+        drop eval_gradient_span_q16(g, places[0i64...1024i64], c.n[3i64], c.n[4i64] + y, line);
+        drop put_words(o, line);
+        y = y + 1i64;
+    }
+    pass true;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        bool:good = true;
+        pick (c.n[0i64]) {
+            (20i64) { good = raw ramp(b, c, @o); },
+            (21i64) { good = raw gradient(b, c, @o); },
+            (22i64) { int64:p = c.from; while (p < c.to) decreases (c.to - p) { drop put64(@o, raw atan2_turns(raw get64(b, p), raw get64(b, p + 8i64))); p = p + 16i64; } },
+            (*) { drop row(b, c, @o); }
+        }
+        drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:any_word = uint32(int64:n) never fails { pass ((raw veil_any(n)) & 4294967295i64) =>! uint32; };
+
+func:any_row = NIL(uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { w[i] = raw any_word(i); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:proof_rows = int32() never fails {
+    uint32[7]:d = [];
+    uint32[7]:s = [];
+    buffer:cov = buffer_new(7i64);
+    drop any_row(d[0i64...7i64]);
+    drop any_row(s[0i64...7i64]);
+    drop veil_bytes(cov[0i64...7i64]);
+    drop blend_solid_row(d[0i64...7i64], raw any_word(1i64));
+    drop blend_cover_row(d[0i64...7i64], raw any_word(1i64), cov[0i64...7i64]);
+    drop blend_scaled_row(d[0i64...7i64], s[0i64...7i64], raw any_word(1i64));
+    drop blend_covered_row(d[0i64...7i64], s[0i64...7i64], cov[0i64...7i64]);
+    drop keep_covered_row(d[0i64...7i64], s[0i64...7i64], cov[0i64...7i64]);
+    drop mask_row(d[0i64...7i64], s[0i64...7i64], (raw veil_any(1i64)) == 5i64);
+    TextInk:t = raw text_ink(raw any_word(1i64));
+    drop blit_glyph_r8_row(d[0i64...7i64], cov[0i64...7i64], @t, (raw veil_any(1i64)) == 5i64);
+    drop blit_glyph_lcd_row(d[0i64...7i64], s[0i64...7i64], @t);
+    pass 0i32;
+};
+
+pub func:proof_modes = int32() never fails {
+    int64:m = raw veil_int(3i64, 0i64, 17i64);
+    discard(raw blend_mode_pixel(raw any_word(1i64), raw any_word(2i64), raw blend_of(m)));
+    pass 0i32;
+};
+
+pub func:proof_gradients = int32() never fails {
+    FbGradient:g = FbGradient{ kind: is ((raw veil_any(1i64)) == 5i64) : GradientKind.Linear : (is ((raw veil_any(1i64)) == 6i64) : GradientKind.Conic : GradientKind.Radial),
+                               extend: is ((raw veil_any(1i64)) == 5i64) : GradientExtend.Repeat : (is ((raw veil_any(1i64)) == 6i64) : GradientExtend.Reflect : GradientExtend.Pad),
+                               ramp: 0i64, no_alpha: false, xx: raw veil_any(1i64), yx: raw veil_any(2i64), dx: raw veil_any(3i64), xy: raw veil_any(4i64), yy: raw veil_any(5i64),
+                               dy: raw veil_any(6i64), focal_x: raw veil_any(7i64), focal_r: raw veil_any(8i64) };
+    uint32[1024]:ramp = [];
+    uint32[9]:out = [];
+    if (raw gradient_is_good(g, 1024i64)) { drop eval_gradient_span_q16(g, ramp[0i64...1024i64], raw clamp_coord(raw veil_any(1i64)), raw clamp_coord(raw veil_any(1i64)), out[0i64...9i64]); }
+    GradientStopQ16[3]:stops = [GradientStopQ16{ offset: raw veil_any(1i64), color: raw any_word(1i64) }, GradientStopQ16{ offset: raw veil_any(2i64), color: raw any_word(2i64) },
+                                GradientStopQ16{ offset: raw veil_any(3i64), color: raw any_word(3i64) }];
+    discard(raw build_gradient_ramp_1024(stops[0i64...3i64], (raw veil_any(1i64)) == 5i64, ramp[0i64...1024i64]));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit (raw proof_rows()) + (raw proof_modes()) + (raw proof_gradients());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

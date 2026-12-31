@@ -1,0 +1,300 @@
+mod:sdf_shadow_q6;
+
+// How much of a pixel a rectangle with corners covers, what its border does, and how dark its shadow is there. Everything goes by the distance of the middle of the pixel, with the formulas of
+// the parity matrix (NPKRENDER-INTEGRATION-BLUEPRINT.md 3.2), so that npkrender-gpu gives the same. Coordinates have 6 fractional bits.
+use "../contracts/primitives_fb.npk".*;
+
+func:least = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+func:most = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+func:held = int64(int64:v, int64:low, int64:high) pure never fails { pass (is (v < low) : low : (is (v > high) : high : v)); };
+
+func:bit_length = int64(int64:v) pure never fails {
+    int64:n = 0i64;
+    int64:r = v;
+    if (r >= 4294967296i64) { r = r >> 32i64; n = 32i64; }
+    if (r >= 65536i64) { r = r >> 16i64; n = n + 16i64; }
+    if (r >= 256i64) { r = r >> 8i64; n = n + 8i64; }
+    if (r >= 16i64) { r = r >> 4i64; n = n + 4i64; }
+    if (r >= 4i64) { r = r >> 2i64; n = n + 2i64; }
+    if (r >= 2i64) { r = r >> 1i64; n = n + 1i64; }
+    pass (is (r > 0i64) : n + 1i64 : n);
+};
+
+// The largest whole number whose square is not above n. 0 for negative ones.
+pub func:isqrt64_det = int64(int64:n) pure never fails {
+    if (n <= 0i64) { pass 0i64; }
+    // n is x 4^k with x from 1/4 to 1. The line sqrt(1/8) + sqrt(1/2) x is above the root, by 6 % at most. Each step of Newton's stays above it, and leaves half of the square of
+    // what was too much: 2^-39 of the root after three
+    int64:k = ((raw bit_length(n)) + 1i64) >> 1i64;
+    int64:r = (((91i64 << k) + (182i64 * (n >> k))) >> 8i64) + 2i64;
+    int64:step = 0i64;
+    while (step < 3i64) decreases (3i64 - step) {
+        if (r <= 0i64) { pass 0i64; }
+        r = (r + (n / r)) >> 1i64;
+        step = step + 1i64;
+    }
+    r = raw least(r, 3037000499i64);                // that of the largest n
+    if (r * r > n) { r = r - 1i64; }
+    pass r;
+};
+
+// --- Rectangles with corners
+
+// One whose numbers make sense: x0 <= x1 and y0 <= y1, and no corner is larger than half of a side.
+#[derive(Copy)]
+pub struct:RoundBox = { int64:x0; int64:y0; int64:x1; int64:y1; int64:tl; int64:tr; int64:br; int64:bl; };
+
+pub func:round_box = RoundBox(RectQ6:b, CornersQ6:r) pure never fails {
+    int64:x0 = raw clamp_coord(b.x0);
+    int64:y0 = raw clamp_coord(b.y0);
+    int64:x1 = raw most(raw clamp_coord(b.x1), x0);
+    int64:y1 = raw most(raw clamp_coord(b.y1), y0);
+    int64:half = (raw least(x1 - x0, y1 - y0)) >> 1i64;
+    pass RoundBox{ x0: x0, y0: y0, x1: x1, y1: y1, tl: raw held(r.top_left, 0i64, half), tr: raw held(r.top_right, 0i64, half), br: raw held(r.bottom_right, 0i64, half),
+                   bl: raw held(r.bottom_left, 0i64, half) };
+};
+
+// Coverage from 0 to 255 for a distance to the edge, which is negative inside.
+pub func:alpha_of_edge = int64(int64:d_q6) pure never fails { pass ((((raw held(32i64 - d_q6, 0i64, 64i64)) * 255i64) + 32i64) >> 6i64); };
+pub func:alpha_of_corner = int64(int64:d_q10) pure never fails { pass ((((raw held(512i64 - d_q10, 0i64, 1024i64)) * 255i64) + 512i64) >> 10i64); };
+
+// The coverage of the pixel whose middle is (px, py).
+pub func:eval_rrect_sdf_q6 = int64(RoundBox:b, int64:px, int64:py) pure never fails {
+    bool:left = (2i64 * px < b.x0 + b.x1);
+    bool:top = (2i64 * py < b.y0 + b.y1);
+    int64:r = is (top) : (is (left) : b.tl : b.tr) : (is (left) : b.bl : b.br);
+    int64:ex = is (left) : b.x0 - px : px - b.x1;
+    int64:ey = is (top) : b.y0 - py : py - b.y1;
+    int64:qx = ex + r;
+    int64:qy = ey + r;
+    if ((qx > 0i64) && (qy > 0i64)) { pass (raw alpha_of_corner((raw isqrt64_det(((qx * qx) + (qy * qy)) << 8i64)) - (r << 4i64))); }
+    pass (raw alpha_of_edge(raw most(ex, ey)));
+};
+
+// What a row of pixels has of a shape: nothing before `from` and from `to` on, `level` from `flat_from` to before `flat_to`, and between them what was written for each pixel.
+#[derive(Copy)]
+pub struct:RowSpan = { int64:from; int64:flat_from; int64:flat_to; int64:to; int64:level; };
+pub fixed RowSpan:NO_SPAN = RowSpan{ from: 0i64, flat_from: 0i64, flat_to: 0i64, to: 0i64, level: 0i64 };
+
+// The coverage of the pixels x0 to before x1 of the row y. cov[x - x0] gets it where it isn't the same all along.
+pub func:rrect_row = RowSpan(RoundBox:b, int64:y, int64:x0, int64:x1, uint8[]:cov) never fails {
+    int64:py = (y << 6i64) + 32i64;
+    bool:top = (2i64 * py < b.y0 + b.y1);
+    int64:ey = is (top) : b.y0 - py : py - b.y1;
+    if (ey >= 32i64) { pass NO_SPAN; }
+    int64:from = raw held(b.x0 >> 6i64, x0, x1);
+    int64:to = raw held((b.x1 + 63i64) >> 6i64, from, x1);
+    // In the middle of the row only the upper or lower edge counts, or none
+    int64:reach = is (ey > -32i64) : 0i64 - ey : 32i64;
+    int64:rl = is (top) : b.tl : b.bl;
+    int64:rr = is (top) : b.tr : b.br;
+    int64:left = is (ey + rl > 0i64) : raw most(rl, reach) : reach;
+    int64:right = is (ey + rr > 0i64) : raw most(rr, reach) : reach;
+    int64:flat_from = raw held((b.x0 + left + 31i64) >> 6i64, from, to);
+    int64:flat_to = raw held((b.x1 - right + 32i64) >> 6i64, flat_from, to);
+    if (cov.len >= x1 - x0) {
+        int64:x = from;
+        while (x < flat_from) decreases (flat_from - x) { cov[x - x0] = (raw eval_rrect_sdf_q6(b, (x << 6i64) + 32i64, py)) =>! uint8; x = x + 1i64; }
+        x = flat_to;
+        while (x < to) decreases (to - x) { cov[x - x0] = (raw eval_rrect_sdf_q6(b, (x << 6i64) + 32i64, py)) =>! uint8; x = x + 1i64; }
+    }
+    pass RowSpan{ from: from, flat_from: flat_from, flat_to: flat_to, to: to, level: raw alpha_of_edge(ey) };
+};
+
+// The inner edge of a border: a rectangle whose corners are quarters of ellipses, when the border isn't as wide on both sides of them.
+#[derive(Copy)]
+pub struct:InnerBox = {
+    int64:x0; int64:y0; int64:x1; int64:y1;
+    int64:tl_x; int64:tl_y; int64:tr_x; int64:tr_y; int64:br_x; int64:br_y; int64:bl_x; int64:bl_y;
+    bool:none;              // nothing is left inside
+};
+
+pub func:inner_box = InnerBox(RoundBox:b, SidesQ6:s) pure never fails {
+    int64:t = raw held(s.top, 0i64, COORD_MOST);
+    int64:r = raw held(s.right, 0i64, COORD_MOST);
+    int64:o = raw held(s.bottom, 0i64, COORD_MOST);
+    int64:l = raw held(s.left, 0i64, COORD_MOST);
+    InnerBox:i = InnerBox{ x0: b.x0 + l, y0: b.y0 + t, x1: b.x1 - r, y1: b.y1 - o, tl_x: raw most(b.tl - l, 0i64), tl_y: raw most(b.tl - t, 0i64), tr_x: raw most(b.tr - r, 0i64),
+                           tr_y: raw most(b.tr - t, 0i64), br_x: raw most(b.br - r, 0i64), br_y: raw most(b.br - o, 0i64), bl_x: raw most(b.bl - l, 0i64), bl_y: raw most(b.bl - o, 0i64), none: false };
+    i.none = ((i.x0 >= i.x1) || (i.y0 >= i.y1));
+    pass i;
+};
+
+// The coverage of what is inside of the border at (px, py).
+pub func:eval_rrect_border_q6 = int64(InnerBox:b, int64:px, int64:py) pure never fails {
+    if (b.none) { pass 0i64; }
+    bool:left = (2i64 * px < b.x0 + b.x1);
+    bool:top = (2i64 * py < b.y0 + b.y1);
+    int64:rx = is (top) : (is (left) : b.tl_x : b.tr_x) : (is (left) : b.bl_x : b.br_x);
+    int64:ry = is (top) : (is (left) : b.tl_y : b.tr_y) : (is (left) : b.bl_y : b.br_y);
+    // With nothing left in one direction it is a square corner
+    if ((rx == 0i64) || (ry == 0i64)) {
+        rx = 0i64;
+        ry = 0i64;
+    }
+    int64:ex = is (left) : b.x0 - px : px - b.x1;
+    int64:ey = is (top) : b.y0 - py : py - b.y1;
+    int64:qx = ex + rx;
+    int64:qy = ey + ry;
+    if ((qx > 0i64) && (qy > 0i64)) {
+        if (rx == ry) { pass (raw alpha_of_corner((raw isqrt64_det(((qx * qx) + (qy * qy)) << 8i64)) - (rx << 4i64))); }
+        // k = |(x / rx, y / ry)| is 1 on the ellipse, and (k - 1) k / |(x / rx^2, y / ry^2)| nearly the distance from it. u and v have 16 fractional bits, and their quotients by the
+        // radii in pixels too
+        int64:u = raw least((qx << 16i64) / rx, 268435456i64);
+        int64:v = raw least((qy << 16i64) / ry, 268435456i64);
+        int64:k = raw isqrt64_det((u * u) + (v * v));
+        int64:gx = (u << 6i64) / rx;
+        int64:gy = (v << 6i64) / ry;
+        int64:g = raw isqrt64_det((raw square(gx)) + (raw square(gy)));
+        if (g <= 0i64) { pass 0i64; }
+        // The ellipse is inside of the rectangle, and its edge no nearer than that
+        int64:d = raw held(((((k - 65536i64) * k) >> 16i64) << 10i64) / g, -1048576i64, 1048576i64);
+        pass (raw alpha_of_corner(raw most(d, (raw most(ex, ey)) << 4i64)));
+    }
+    pass (raw alpha_of_edge(raw most(ex, ey)));
+};
+
+func:square = int64(int64:v) pure never fails { int64:h = raw held(v, -2147483647i64, 2147483647i64); pass h * h; };
+
+// The pixels of a row, as in rrect_row. Outside of the row's own part nothing is inside.
+pub func:border_row = RowSpan(InnerBox:b, int64:y, int64:x0, int64:x1, uint8[]:cov) never fails {
+    if (b.none) { pass NO_SPAN; }
+    int64:py = (y << 6i64) + 32i64;
+    bool:top = (2i64 * py < b.y0 + b.y1);
+    int64:ey = is (top) : b.y0 - py : py - b.y1;
+    if (ey >= 32i64) { pass NO_SPAN; }
+    int64:from = raw held(b.x0 >> 6i64, x0, x1);
+    int64:to = raw held((b.x1 + 63i64) >> 6i64, from, x1);
+    int64:reach = is (ey > -32i64) : 0i64 - ey : 32i64;
+    int64:left = is (ey + (is (top) : b.tl_y : b.bl_y) > 0i64) : raw most(is (top) : b.tl_x : b.bl_x, reach) : reach;
+    int64:right = is (ey + (is (top) : b.tr_y : b.br_y) > 0i64) : raw most(is (top) : b.tr_x : b.br_x, reach) : reach;
+    int64:flat_from = raw held((b.x0 + left + 31i64) >> 6i64, from, to);
+    int64:flat_to = raw held((b.x1 - right + 32i64) >> 6i64, flat_from, to);
+    if (cov.len >= x1 - x0) {
+        int64:x = from;
+        while (x < flat_from) decreases (flat_from - x) { cov[x - x0] = (raw eval_rrect_border_q6(b, (x << 6i64) + 32i64, py)) =>! uint8; x = x + 1i64; }
+        x = flat_to;
+        while (x < to) decreases (to - x) { cov[x - x0] = (raw eval_rrect_border_q6(b, (x << 6i64) + 32i64, py)) =>! uint8; x = x + 1i64; }
+    }
+    pass RowSpan{ from: from, flat_from: flat_from, flat_to: flat_to, to: to, level: raw alpha_of_edge(ey) };
+};
+
+// --- Shadows
+
+// erf(i / 64) with 16 fractional bits. Beyond 4 it is 1.
+pub fixed int64[257]:ERF_LUT = [
+    0i64, 1155i64, 2310i64, 3464i64, 4616i64, 5766i64, 6913i64, 8056i64, 9196i64, 10331i64, 11461i64, 12586i64, 13705i64, 14817i64, 15922i64, 17020i64,
+    18109i64, 19190i64, 20263i64, 21325i64, 22378i64, 23421i64, 24453i64, 25475i64, 26484i64, 27482i64, 28468i64, 29441i64, 30402i64, 31350i64, 32284i64, 33205i64,
+    34111i64, 35004i64, 35883i64, 36747i64, 37596i64, 38431i64, 39251i64, 40055i64, 40845i64, 41619i64, 42378i64, 43121i64, 43849i64, 44562i64, 45259i64, 45940i64,
+    46606i64, 47257i64, 47892i64, 48512i64, 49117i64, 49706i64, 50281i64, 50840i64, 51385i64, 51915i64, 52431i64, 52932i64, 53419i64, 53891i64, 54350i64, 54795i64,
+    55227i64, 55646i64, 56051i64, 56444i64, 56824i64, 57191i64, 57546i64, 57890i64, 58221i64, 58542i64, 58851i64, 59149i64, 59436i64, 59713i64, 59980i64, 60236i64,
+    60483i64, 60721i64, 60949i64, 61168i64, 61379i64, 61581i64, 61775i64, 61961i64, 62139i64, 62310i64, 62473i64, 62630i64, 62780i64, 62923i64, 63059i64, 63190i64,
+    63315i64, 63434i64, 63547i64, 63655i64, 63758i64, 63856i64, 63950i64, 64039i64, 64123i64, 64204i64, 64280i64, 64352i64, 64421i64, 64486i64, 64548i64, 64607i64,
+    64663i64, 64715i64, 64765i64, 64812i64, 64856i64, 64898i64, 64938i64, 64976i64, 65011i64, 65044i64, 65076i64, 65105i64, 65133i64, 65160i64, 65184i64, 65208i64,
+    65229i64, 65250i64, 65269i64, 65287i64, 65304i64, 65320i64, 65335i64, 65349i64, 65362i64, 65374i64, 65386i64, 65396i64, 65406i64, 65416i64, 65424i64, 65433i64,
+    65440i64, 65447i64, 65454i64, 65460i64, 65466i64, 65471i64, 65476i64, 65480i64, 65485i64, 65489i64, 65492i64, 65496i64, 65499i64, 65502i64, 65505i64, 65507i64,
+    65509i64, 65511i64, 65513i64, 65515i64, 65517i64, 65519i64, 65520i64, 65521i64, 65523i64, 65524i64, 65525i64, 65526i64, 65527i64, 65527i64, 65528i64, 65529i64,
+    65529i64, 65530i64, 65531i64, 65531i64, 65531i64, 65532i64, 65532i64, 65533i64, 65533i64, 65533i64, 65533i64, 65534i64, 65534i64, 65534i64, 65534i64, 65534i64,
+    65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65535i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64,
+    65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64,
+    65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64,
+    65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64, 65536i64,
+    65536i64
+];
+
+// A rectangle with corners behind a Gauss filter, whose integral over a rectangle is a product of two error functions. For the corners the height is cut into four parts between 15/8 sigma above
+// the pixel and below it, the two outer ones going on to the end of the box, and each has the width that the shape has in its middle. So square corners are exact, and round ones off by a
+// 30th at most.
+#[derive(Copy)]
+pub struct:ShadowBox = {
+    RoundBox:box;
+    int64:sigma;
+    int64:by;               // a distance of 1/1024 pixel, times this, is 1/65536 of an entry of ERF_LUT with 20 more bits
+    bool:hard;              // no blur that could be seen
+    bool:none;              // no shape is left
+};
+
+pub fixed int64:HARD_SIGMA = 20i64;
+
+pub func:shadow_box = ShadowBox(RectQ6:box, CornersQ6:radii, int64:sigma_q6, int64:dx, int64:dy, int64:spread, bool:inset) pure never fails {
+    int64:more = raw clamp_coord(is (inset) : 0i64 - (raw clamp_coord(spread)) : spread);
+    int64:x = raw clamp_coord(dx);
+    int64:y = raw clamp_coord(dy);
+    RectQ6:b = RectQ6{ x0: (raw clamp_coord(box.x0)) + x - more, y0: (raw clamp_coord(box.y0)) + y - more, x1: (raw clamp_coord(box.x1)) + x + more, y1: (raw clamp_coord(box.y1)) + y + more };
+    // A square corner stays one
+    CornersQ6:r = CornersQ6{ top_left: is (radii.top_left > 0i64) : (raw clamp_coord(radii.top_left)) + more : 0i64, top_right: is (radii.top_right > 0i64) : (raw clamp_coord(radii.top_right)) + more : 0i64,
+                             bottom_right: is (radii.bottom_right > 0i64) : (raw clamp_coord(radii.bottom_right)) + more : 0i64,
+                             bottom_left: is (radii.bottom_left > 0i64) : (raw clamp_coord(radii.bottom_left)) + more : 0i64 };
+    int64:sigma = raw least(sigma_q6, 1048576i64);
+    if (sigma < 1i64) { sigma = 1i64; }
+    pass ShadowBox{ box: raw round_box(b, r), sigma: sigma, by: 3037000500i64 / sigma, hard: sigma_q6 < HARD_SIGMA, none: (b.x0 >= b.x1) || (b.y0 >= b.y1) };
+};
+
+// erf(d / (sigma sqrt 2)) with 16 fractional bits, for d in 1/1024 of a pixel.
+pub func:erf_at = int64(int64:d_q10, int64:by) never fails {
+    int64:v = ((is (d_q10 < 0i64) : 0i64 - d_q10 : d_q10) * by) >> 20i64;
+    int64:e = 65536i64;
+    if (v < 262144i64) {
+        int64:i = raw held(v >> 10i64, 0i64, 255i64);
+        e = ERF_LUT[i] + ((((ERF_LUT[i + 1i64] - ERF_LUT[i]) * (v & 1023i64)) + 512i64) >> 10i64);
+    }
+    pass (is (d_q10 < 0i64) : 0i64 - e : e);
+};
+
+// What a row of pixels needs of a shadow: up to four parts of the height, with twice their weights, and where the shape begins and ends in each, in 1/1024 of a pixel.
+#[derive(Copy)]
+pub struct:ShadowRow = { int64:count; int64[4]:weight; int64[4]:left; int64[4]:right; };
+
+// How far a round corner of the radius r takes the side in at a height that is `in_zone` below the beginning of the straight part, all in 1/1024 of a pixel.
+func:taken_in = int64(int64:r, int64:in_zone) pure never fails {
+    if (in_zone <= 0i64) { pass 0i64; }
+    int64:d = raw least(in_zone, r);
+    pass r - (raw isqrt64_det((r * r) - (d * d)));
+};
+
+pub func:shadow_row = ShadowRow(ShadowBox:s, int64:y) never fails {
+    RoundBox:b = s.box;
+    int64:py = (y << 6i64) + 32i64;
+    int64:low = (b.y0 - py) << 4i64;
+    int64:high = (b.y1 - py) << 4i64;
+    int64:part = 30i64 * s.sigma;               // 15/8 of it
+    int64:from = raw held(0i64 - part, low, high);
+    int64:to = raw held(part, low, high);
+    ShadowRow:r = ShadowRow{ count: 4i64, weight: [], left: [], right: [] };
+    int64:before = raw erf_at(low, s.by);
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        int64:e0 = from + (((to - from) * k) >> 2i64);
+        int64:e1 = from + (((to - from) * (k + 1i64)) >> 2i64);
+        int64:here = is (k == 3i64) : raw erf_at(high, s.by) : raw erf_at(e1, s.by);
+        r.weight[k] = here - before;
+        before = here;
+        int64:m = (py << 4i64) + ((e0 + e1) >> 1i64);       // the height of its middle
+        int64:above = (b.y0 << 4i64) - m;                   // how far the box begins below it, and ends above it: negative inside
+        int64:below = m - (b.y1 << 4i64);
+        r.left[k] = (b.x0 << 4i64) + (raw most(raw taken_in(b.tl << 4i64, above + (b.tl << 4i64)), raw taken_in(b.bl << 4i64, below + (b.bl << 4i64))));
+        r.right[k] = (b.x1 << 4i64) - (raw most(raw taken_in(b.tr << 4i64, above + (b.tr << 4i64)), raw taken_in(b.br << 4i64, below + (b.br << 4i64))));
+        k = k + 1i64;
+    }
+    // Without corners the four parts are one
+    if ((r.left[0i64] == r.left[1i64]) && (r.left[1i64] == r.left[2i64]) && (r.left[2i64] == r.left[3i64]) && (r.right[0i64] == r.right[1i64]) && (r.right[1i64] == r.right[2i64])
+        && (r.right[2i64] == r.right[3i64])) {
+        r.weight[0i64] = r.weight[0i64] + r.weight[1i64] + r.weight[2i64] + r.weight[3i64];
+        r.count = 1i64;
+    }
+    pass r;
+};
+
+// The part of the light that the shape takes at the pixel x of that row, from 0 to 255.
+pub func:eval_box_shadow_erf_q16 = int64(ShadowRow:r, int64:by, int64:x) never fails {
+    int64:px = (x << 10i64) + 512i64;
+    int64:sum = 0i64;
+    int64:k = 0i64;
+    while (k < r.count) decreases (r.count - k) {
+        if (k > 3i64) { break; }
+        sum = sum + (r.weight[k] * ((raw erf_at(r.right[k] - px, by)) - (raw erf_at(r.left[k] - px, by))));
+        k = k + 1i64;
+    }
+    // Twice too large in both directions, with 32 fractional bits
+    pass (raw held(((sum * 255i64) + 8589934592i64) >> 34i64, 0i64, 255i64));
+};

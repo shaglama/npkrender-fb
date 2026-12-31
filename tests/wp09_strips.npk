@@ -1,0 +1,81 @@
+mod:wp09_strips;
+
+use "../src/contracts/primitives_fb.npk".*;
+use "../src/kernels/sparse_strips.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// Each case is a path. n[0]: 1 for the even-odd rule, 2 for no picture. n[1] to n[4] are the clip, and n[5] how far around it the picture goes. The answer is whether it went well, how many
+// strips and bytes of coverage there are, and the coverage of the pixels, once by rectangles and once by tiles: their kinds and pixels.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    StripBuilder:s = raw strip_builder();
+    FbCmdList:l = raw cmd_list();
+    List<int64>:p = raw list_init::<int64>(64i64);
+    List<uint8>:mask = raw list_init::<uint8>(64i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        drop list_clear(@p);
+        int64:i = c.from;
+        while (i + 8i64 <= c.to) decreases (c.to - i) { drop list_push(@p, raw get64(b, i)); i = i + 8i64; }
+        RectPx:clip = RectPx{ x0: c.n[1i64], y0: c.n[2i64], x1: c.n[3i64], y1: c.n[4i64] };
+        // Behind what the case before left, half of the time
+        if ((c.n[0i64] & 4i64) == 0i64) { drop clear_cmds(@l); }
+        int64:before = l.coverage.count;
+        StripRange:r = raw flatten_path_to_strips_q6(@s, p[0i64...p.count], (c.n[0i64] & 1i64) == 1i64, clip, @l);
+        if ((c.n[0i64] & 2i64) == 0i64) {
+            RectPx:around = RectPx{ x0: clip.x0 - c.n[5i64], y0: clip.y0 - c.n[5i64], x1: clip.x1 + c.n[5i64], y1: clip.y1 + c.n[5i64] };
+            int64:w = around.x1 - around.x0;
+            int64:n = w * (around.y1 - around.y0);
+            while (mask.count < n) decreases (n - mask.count) { drop list_push(@mask, 0u8); }
+            if (!(raw strips_to_mask(@l, r.from, r.count, around, mask[0i64...n], w))) { r.ok = false; }
+            drop put_text(@o, mask[0i64...n]);
+            uint8[256]:tile = [];
+            int64:y = around.y0 & -16i64;
+            while (y < around.y1) decreases (around.y1 - y) {
+                int64:x = around.x0 & -16i64;
+                while (x < around.x1) decreases (around.x1 - x) {
+                    TileCover:k = raw strips_in_tile(@l, r.from, r.count, x, y, tile[0i64...256i64]);
+                    drop put64(@o, k =>! int64);
+                    if (k != TileCover.Nothing) { drop put_text(@o, tile[0i64...256i64]); }
+                    x = x + 16i64;
+                }
+                y = y + 16i64;
+            }
+        }
+        drop put64(@o, r.bounds.x0); drop put64(@o, r.bounds.y0); drop put64(@o, r.bounds.x1); drop put64(@o, r.bounds.y1);
+        drop answer(is (r.ok) : 1i64 : 0i64, r.count, l.coverage.count - before, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(raw arg(argv, 1i64)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

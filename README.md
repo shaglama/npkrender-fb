@@ -2,7 +2,7 @@
 
 A 2D renderer for CPUs for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It will draw user interfaces into plain memory, for machines without a GPU, for tests, and for the moment after a GPU driver has died.
 
-**Planned.** Nothing here can be used yet. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what comes before it.
+**In work.** The kernels are there: damage, rectangles, shadows, gradients, text, outlines and the formats of screens. There is no renderer yet that puts them together. The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what is done.
 
 ## What it will do
 
@@ -19,10 +19,11 @@ A 2D renderer for CPUs for the [npkgui](https://github.com/shaglama/npkgui) stac
 |---|---|
 | [Blueprint](research/NPKRENDER-FB-MASTER-BLUEPRINT.md) | The design, the interfaces that others rely on, the work packages and their acceptance tests |
 | [Phase 0](roadmap/PHASE0-CHECKLIST.md) | Where to begin |
-| `src/seed` | Small programs that pin down the riskiest arithmetic of the plan |
+| `src/damage` | What has changed, and which commands each tile of 16 x 16 pixels needs |
+| `src/kernels` | Rectangles with corners, borders, shadows, blending, gradients, text, outlines, and rows of pixels in the format of a screen |
 
-`scripts/verify_seed.sh` builds the seed with `npkc`, runs it at `-O0` and `-O2`, and has NIKOS check it where that is installed. It
-needs Linux on x86-64 and LLVM 20.1.8.
+`scripts/ci.sh` runs every test. It needs Linux on x86-64, `npkc`, LLVM 20.1.8, Python 3.14 and NIKOS, and [npkimg](https://github.com/shaglama/npkimg) checked out next to this repository.
+`python3 tests/suite.py --references` installs numpy for the references.
 
 ## License
 

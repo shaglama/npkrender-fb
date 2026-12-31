@@ -1,0 +1,79 @@
+mod:scene;
+
+// A list of commands from the bytes that tests/scene.py writes.
+use "../src/contracts/pixel_scanout.npk".*;
+use "../src/contracts/primitives_fb.npk".*;
+use "./words.npk".{get64};
+
+fixed int64:CMD_BYTES = 288i64;
+fixed int64:GRADIENT_BYTES = 96i64;
+
+func:kind_of = FbPrimKind(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass FbPrimKind.OpaqueRect; }, (1i64) { pass FbPrimKind.RRectSdf; }, (2i64) { pass FbPrimKind.BoxShadowLut; }, (3i64) { pass FbPrimKind.SparseStripSpan; },
+        (4i64) { pass FbPrimKind.AtlasBlit; }, (5i64) { pass FbPrimKind.GlyphMaskBlit; }, (6i64) { pass FbPrimKind.PushClip; }, (7i64) { pass FbPrimKind.PushLayer; },
+        (8i64) { pass FbPrimKind.PushMask; }, (9i64) { pass FbPrimKind.Pop; }, (*) { pass FbPrimKind.ScrollRect; }
+    }
+};
+
+pub func:blend_of = FbBlend(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass FbBlend.SrcOver; }, (1i64) { pass FbBlend.Multiply; }, (2i64) { pass FbBlend.Screen; }, (3i64) { pass FbBlend.Overlay; }, (4i64) { pass FbBlend.Darken; },
+        (5i64) { pass FbBlend.Lighten; }, (6i64) { pass FbBlend.ColorDodge; }, (7i64) { pass FbBlend.ColorBurn; }, (8i64) { pass FbBlend.HardLight; }, (9i64) { pass FbBlend.SoftLight; },
+        (10i64) { pass FbBlend.Difference; }, (11i64) { pass FbBlend.Exclusion; }, (12i64) { pass FbBlend.Hue; }, (13i64) { pass FbBlend.Saturation; }, (14i64) { pass FbBlend.Color; },
+        (15i64) { pass FbBlend.Luminosity; }, (*) { pass FbBlend.Plus; }
+    }
+};
+
+func:rect_q6 = RectQ6(fixed uint8[]:b, int64:at) never fails {
+    pass RectQ6{ x0: raw get64(b, at), y0: raw get64(b, at + 8i64), x1: raw get64(b, at + 16i64), y1: raw get64(b, at + 24i64) };
+};
+
+func:corners = CornersQ6(fixed uint8[]:b, int64:at) never fails {
+    pass CornersQ6{ top_left: raw get64(b, at), top_right: raw get64(b, at + 8i64), bottom_right: raw get64(b, at + 16i64), bottom_left: raw get64(b, at + 24i64) };
+};
+
+func:cmd_at = FbPrimCmd(fixed uint8[]:b, int64:at) never fails {
+    pass FbPrimCmd{
+        kind: raw kind_of(raw get64(b, at)), paint: is ((raw get64(b, at + 8i64)) == 0i64) : FbPaint.Solid : FbPaint.Gradient, color: (raw get64(b, at + 16i64)) =>! uint32,
+        border_color: (raw get64(b, at + 24i64)) =>! uint32,
+        clip: RectPx{ x0: raw get64(b, at + 32i64), y0: raw get64(b, at + 40i64), x1: raw get64(b, at + 48i64), y1: raw get64(b, at + 56i64) },
+        round_clip: raw get64(b, at + 64i64), box: raw rect_q6(b, at + 72i64), radii: raw corners(b, at + 104i64),
+        border: SidesQ6{ top: raw get64(b, at + 136i64), right: raw get64(b, at + 144i64), bottom: raw get64(b, at + 152i64), left: raw get64(b, at + 160i64) },
+        inset: (raw get64(b, at + 168i64)) != 0i64, gradient: raw get64(b, at + 176i64), sigma: raw get64(b, at + 184i64), spread: raw get64(b, at + 192i64), dx: raw get64(b, at + 200i64),
+        dy: raw get64(b, at + 208i64), from: raw get64(b, at + 216i64), count: raw get64(b, at + 224i64), page: raw get64(b, at + 232i64), no_alpha: (raw get64(b, at + 240i64)) != 0i64,
+        src_x: raw get64(b, at + 248i64), src_y: raw get64(b, at + 256i64), opacity: raw get64(b, at + 264i64), blend: raw blend_of(raw get64(b, at + 272i64)),
+        luminance: (raw get64(b, at + 280i64)) != 0i64 };
+};
+
+pub func:gradient_at = FbGradient(fixed uint8[]:b, int64:at) never fails {
+    int64:kind = raw get64(b, at);
+    int64:extend = raw get64(b, at + 8i64);
+    pass FbGradient{ kind: is (kind == 0i64) : GradientKind.Linear : (is (kind == 1i64) : GradientKind.Radial : GradientKind.Conic),
+                     extend: is (extend == 0i64) : GradientExtend.Pad : (is (extend == 1i64) : GradientExtend.Repeat : GradientExtend.Reflect),
+                     ramp: raw get64(b, at + 16i64), no_alpha: (raw get64(b, at + 24i64)) != 0i64, xx: raw get64(b, at + 32i64), yx: raw get64(b, at + 40i64), dx: raw get64(b, at + 48i64),
+                     xy: raw get64(b, at + 56i64), yy: raw get64(b, at + 64i64), dy: raw get64(b, at + 72i64), focal_x: raw get64(b, at + 80i64), focal_r: raw get64(b, at + 88i64) };
+};
+
+// Fills the list from `at` on. What is behind it.
+pub func:read_scene = int64(fixed uint8[]:b, int64:at, FbCmdList->:l) never fails {
+    drop clear_cmds(l);
+    int64:p = at;
+    int64:n = raw get64(b, p);
+    p = p + 8i64;
+    while (n > 0i64) decreases n { drop list_push(@l.cmds, raw cmd_at(b, p)); p = p + CMD_BYTES; n = n - 1i64; }
+    n = raw get64(b, p);
+    p = p + 8i64;
+    while (n > 0i64) decreases n { drop list_push(@l.gradients, raw gradient_at(b, p)); p = p + GRADIENT_BYTES; n = n - 1i64; }
+    n = raw get64(b, p);
+    p = p + 8i64;
+    while (n > 0i64) decreases n { drop list_push(@l.ramps, raw word32(b, p)); p = p + 4i64; n = n - 1i64; }
+    n = raw get64(b, p);
+    p = p + 8i64;
+    while (n > 0i64) decreases n { drop list_push(@l.round_clips, RoundClip{ box: raw rect_q6(b, p), radii: raw corners(b, p + 32i64) }); p = p + 64i64; n = n - 1i64; }
+    pass p;
+};
+
+pub func:word32 = uint32(fixed uint8[]:b, int64:at) never fails {
+    pass (b[at] => uint32) | ((b[at + 1i64] => uint32) << 8u32) | ((b[at + 2i64] => uint32) << 16u32) | ((b[at + 3i64] => uint32) << 24u32);
+};

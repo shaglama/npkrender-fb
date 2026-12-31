@@ -1,0 +1,101 @@
+mod:scanout_convert;
+
+// Rows of finished pixels as the target wants them. What the target has is never read: its memory may be a hundred times slower to read than to write. So each byte is written once, from the left
+// to the right, and nothing between the rows is touched.
+use "../contracts/pixel_scanout.npk".*;
+
+// Thresholds of a pattern of 4 x 4 pixels, from 0 to 15: with them the places next to each other round differently, so that a slow gradient has no steps on a screen with few colours.
+fixed uint32[16]:BAYER4 = [0u32, 8u32, 2u32, 10u32, 12u32, 4u32, 14u32, 6u32, 3u32, 11u32, 1u32, 9u32, 15u32, 7u32, 13u32, 5u32];
+
+// A byte as a number of `bits` bits, rounded up when what is lost is more than the threshold t from 0 to 15 of 16 parts. 0 and 255 are what they are in every number of bits.
+func:reduced = uint32(uint32:v, int64:bits, uint32:t) pure never fails {
+    if (bits <= 0i64) { pass 0u32; }
+    uint32:most = ((1u32 << ((is (bits > 16i64) : 16i64 : bits) =>! uint32)) - 1u32);
+    pass ((v *% most *% 16u32) +% (is (bits < 8i64) : (t *% 255u32) +% 127u32 : 2040u32)) / 4080u32;
+};
+
+pub func:pack_bitfield = uint32(uint32:c, BitfieldLayout:l, int64:x, int64:y) never fails {
+    uint32:t = BAYER4[((y & 3i64) * 4i64) + (x & 3i64)];
+    uint32:v = (raw reduced((c >> 16u32) & 255u32, l.red_bits, t)) << ((l.red_at & 31i64) =>! uint32);
+    v = v | ((raw reduced((c >> 8u32) & 255u32, l.green_bits, t)) << ((l.green_at & 31i64) =>! uint32));
+    v = v | ((raw reduced(c & 255u32, l.blue_bits, t)) << ((l.blue_at & 31i64) =>! uint32));
+    pass v | ((raw reduced(c >> 24u32, l.alpha_bits, 0u32)) << ((l.alpha_at & 31i64) =>! uint32));
+};
+
+// The pixels `s` as the ones from x on in the row y of the target. `out` begins at the first of them. False when it is too short.
+pub func:flush_row_to_scanout = bool(fixed uint32[]:s, PixelFormat:f, BitfieldLayout:l, int64:x, int64:y, uint8[]:out) never fails {
+    int64:n = s.len;
+    if ((n > MOST_SIDE) || (!(raw layout_is_good(l))) || (n * l.bytes > out.len)) { pass false; }
+    int64:i = 0i64;
+    int64:at = 0i64;
+    pick (f) {
+        (PixelFormat.Bgra8Premul, PixelFormat.Argb8888, PixelFormat.Xrgb8888) {
+            uint32:more = is (f == PixelFormat.Xrgb8888) : 4278190080u32 : 0u32;
+            while (i < n) decreases (n - i) {
+                uint32:c = s[i] | more;
+                uint8[]:q = out[at...(at + 4i64)];
+                q[0i64] = (c & 255u32) =>! uint8;
+                q[1i64] = ((c >> 8u32) & 255u32) =>! uint8;
+                q[2i64] = ((c >> 16u32) & 255u32) =>! uint8;
+                q[3i64] = (c >> 24u32) =>! uint8;
+                at = at + 4i64;
+                i = i + 1i64;
+            }
+        },
+        (PixelFormat.Abgr8888, PixelFormat.Xbgr8888) {
+            uint32:more = is (f == PixelFormat.Xbgr8888) : 4278190080u32 : 0u32;
+            while (i < n) decreases (n - i) {
+                uint32:c = s[i] | more;
+                uint8[]:q = out[at...(at + 4i64)];
+                q[0i64] = ((c >> 16u32) & 255u32) =>! uint8;
+                q[1i64] = ((c >> 8u32) & 255u32) =>! uint8;
+                q[2i64] = (c & 255u32) =>! uint8;
+                q[3i64] = (c >> 24u32) =>! uint8;
+                at = at + 4i64;
+                i = i + 1i64;
+            }
+        },
+        (PixelFormat.Bgr888, PixelFormat.Rgb888) {
+            uint32:first = is (f == PixelFormat.Rgb888) : 16u32 : 0u32;
+            while (i < n) decreases (n - i) {
+                uint32:c = s[i];
+                uint8[]:q = out[at...(at + 3i64)];
+                q[0i64] = ((c >> first) & 255u32) =>! uint8;
+                q[1i64] = ((c >> 8u32) & 255u32) =>! uint8;
+                q[2i64] = ((c >> (16u32 -% first)) & 255u32) =>! uint8;
+                at = at + 3i64;
+                i = i + 1i64;
+            }
+        },
+        (*) {
+            int64:size = l.bytes;
+            while (i < n) decreases (n - i) {
+                uint32:c = raw pack_bitfield(s[i], l, x + i, y);
+                int64:k = 0i64;
+                while (k < size) decreases (size - k) {
+                    out[at + k] = ((c >> ((8i64 * k) =>! uint32)) & 255u32) =>! uint8;
+                    k = k + 1i64;
+                }
+                at = at + size;
+                i = i + 1i64;
+            }
+        }
+    }
+    pass true;
+};
+
+// A rectangle of pixels, whose rows are `stride` pixels apart, to where it belongs in the target: from (x, y) on. False when it doesn't fit into one of both.
+pub func:flush_tile_to_scanout = bool(fixed uint32[]:pixels, int64:stride, int64:width, int64:height, ScanoutDesc:d, int64:x, int64:y, uint8[]:target) never fails {
+    if ((width < 0i64) || (height < 0i64) || (stride < width) || (stride > MOST_PITCH) || (height > MOST_SIDE)) { pass false; }
+    if ((width == 0i64) || (height == 0i64)) { pass true; }
+    if (!(raw scanout_is_good(d, target.len))) { pass false; }
+    if ((x < 0i64) || (y < 0i64) || (x > d.width) || (y > d.height) || (width > d.width - x) || (height > d.height - y)) { pass false; }
+    if (((height - 1i64) * stride) + width > pixels.len) { pass false; }
+    int64:row = 0i64;
+    while (row < height) decreases (height - row) {
+        int64:at = d.offset + ((y + row) * d.pitch) + (x * d.layout.bytes);
+        if (!(raw flush_row_to_scanout(pixels[(row * stride)...((row * stride) + width)], d.format, d.layout, x, y + row, target[at...(at + (width * d.layout.bytes))]))) { pass false; }
+        row = row + 1i64;
+    }
+    pass true;
+};
