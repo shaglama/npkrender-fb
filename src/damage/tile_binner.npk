@@ -198,30 +198,29 @@ pub func:bin_primitives_with_occlusion = bool(TileGrid16->:g, FbCmdList->:l, Til
         int64:y = r.y0 >> TILE_SHIFT;
         int64:y1 = (r.y1 + TILE - 1i64) >> TILE_SHIFT;
         while (y < y1) decreases (y1 - y) {
-            int64:x = x0;
+            // From one marked tile to the next: mostly there are few, far from each other
+            int64:x = raw next_marked(marked, x0, y);
             while (x < x1) decreases (x1 - x) {
                 int64:t = ((y - g.row_from) * g.columns) + x;
-                if (raw tile_is_marked(marked, x, y)) {
-                    if (g.closed[t] == 1u8) { g.culled = g.culled + 1i64; }
+                if (g.closed[t] == 1u8) { g.culled = g.culled + 1i64; }
+                else {
+                    int64:head = g.heads[t] => int64;
+                    bool:nothing = false;
+                    if (opens && may_go && (head >= 0i64)) { nothing = (g.nodes[head].cmd == mate); }
+                    if (nothing) { g.heads[t] = g.nodes[head].next; }
                     else {
-                        int64:head = g.heads[t] => int64;
-                        bool:nothing = false;
-                        if (opens && may_go && (head >= 0i64)) { nothing = (g.nodes[head].cmd == mate); }
-                        if (nothing) { g.heads[t] = g.nodes[head].next; }
-                        else {
-                            if (g.nodes.count >= MOST_NODES) { pass false; }
-                            g.heads[t] = g.nodes.count =>! int32;
-                            drop list_push(@g.nodes, TileNode{ cmd: i =>! int32, next: head =>! int32 });
-                            if (covers) {
-                                // The whole tile, but for what of it is outside of the target
-                                RectPx:here = raw common_pixels(RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height },
-                                                                RectPx{ x0: x << TILE_SHIFT, y0: y << TILE_SHIFT, x1: (x + 1i64) << TILE_SHIFT, y1: (y + 1i64) << TILE_SHIFT });
-                                if ((raw contains(core.wide, here)) || (raw contains(core.high, here))) { g.closed[t] = 1u8; }
-                            }
+                        if (g.nodes.count >= MOST_NODES) { pass false; }
+                        g.heads[t] = g.nodes.count =>! int32;
+                        drop list_push(@g.nodes, TileNode{ cmd: i =>! int32, next: head =>! int32 });
+                        if (covers) {
+                            // The whole tile, but for what of it is outside of the target
+                            RectPx:here = raw common_pixels(RectPx{ x0: 0i64, y0: 0i64, x1: marked.width, y1: marked.height },
+                                                            RectPx{ x0: x << TILE_SHIFT, y0: y << TILE_SHIFT, x1: (x + 1i64) << TILE_SHIFT, y1: (y + 1i64) << TILE_SHIFT });
+                            if ((raw contains(core.wide, here)) || (raw contains(core.high, here))) { g.closed[t] = 1u8; }
                         }
                     }
                 }
-                x = x + 1i64;
+                x = raw next_marked(marked, x + 1i64, y);
             }
             y = y + 1i64;
         }
